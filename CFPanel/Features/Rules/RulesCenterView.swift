@@ -1,158 +1,108 @@
 import SwiftUI
 
 struct RulesCenterView: View {
-    @Environment(RulesPhaseCatalogViewModel.self) private var rulesPhaseCatalogViewModel
-
-    private var loadedPhaseCount: Int {
-        rulesPhaseCatalogViewModel.phaseStates.filter { $0.ruleset != nil || $0.errorMessage != nil }.count
-    }
+    @Environment(Workspace.self) private var workspace
+    @Environment(RulesViewModel.self) private var rules
 
     var body: some View {
+        let phaseCount = CloudflareRulesetPhase.allCases.count
+
         List {
-            summarySection
-            protectionRulesSection
-            routingRulesSection
+            Section("Rules & Policies") {
+                if let zone = workspace.selectedZone {
+                    LabeledContent("Active Site", value: zone.name)
+                }
+                LabeledContent("Phases", value: phaseCount.formatted())
+                LabeledContent("Loaded", value: rules.loadedPhaseCount.formatted())
+                LabeledContent("Pending", value: (phaseCount - rules.loadedPhaseCount).formatted())
+
+                Text("Open the section that matches the job you are doing. Each rules phase loads its own API response only after you enter it.")
+                    .footnoteStyle()
+            }
+
+            phaseSection(
+                "Traffic Protection",
+                introduction: "Use these phases when you need to block, challenge, or rate-limit incoming traffic.",
+                phases: CloudflareRulesetPhase.protection
+            )
+            phaseSection(
+                "Routing & Delivery",
+                introduction: "Use these phases when you need to steer requests, tune cache behavior, or change origin handling.",
+                phases: CloudflareRulesetPhase.delivery
+            )
         }
         .navigationTitle("Rules & Policies")
     }
 
-    private var summarySection: some View {
-        Section("Rules & Policies") {
-            if let zone = rulesPhaseCatalogViewModel.selectedZone {
-                LabeledContent("Active Site", value: zone.name)
-            }
-
-            LabeledContent("Phases", value: CloudflareRulesetPhase.allCases.count.formatted())
-            LabeledContent("Loaded", value: loadedPhaseCount.formatted())
-            LabeledContent("Pending", value: (CloudflareRulesetPhase.allCases.count - loadedPhaseCount).formatted())
-
-            Text("Open the section that matches the job you are doing. Each rules phase loads its own API response only after you enter it.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var protectionRulesSection: some View {
+    private func phaseSection(
+        _ title: LocalizedStringResource,
+        introduction: LocalizedStringResource,
+        phases: [CloudflareRulesetPhase]
+    ) -> some View {
         Section {
-            Text("Use these phases when you need to block, challenge, or rate-limit incoming traffic.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+            Text(introduction)
+                .footnoteStyle()
 
-            ForEach(trafficPhases) { phase in
+            ForEach(phases) { phase in
                 NavigationLink {
-                    RulesPhaseDetailView(phase: phase)
+                    RulesPhaseView(phase: phase)
                 } label: {
-                    RulesPhaseDirectoryRow(state: rulesPhaseCatalogViewModel.state(for: phase))
+                    RulesPhaseRow(phase: phase, state: rules.state(for: phase))
                 }
             }
         } header: {
-            Text("Traffic Protection")
+            Text(title)
         }
-    }
-
-    private var routingRulesSection: some View {
-        Section {
-            Text("Use these phases when you need to steer requests, tune cache behavior, or change origin handling.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-
-            ForEach(edgeBehaviorPhases) { phase in
-                NavigationLink {
-                    RulesPhaseDetailView(phase: phase)
-                } label: {
-                    RulesPhaseDirectoryRow(state: rulesPhaseCatalogViewModel.state(for: phase))
-                }
-            }
-        } header: {
-            Text("Routing & Delivery")
-        }
-    }
-
-    private var trafficPhases: [CloudflareRulesetPhase] {
-        [
-            .firewallCustom,
-            .firewallManaged,
-            .rateLimit
-        ]
-    }
-
-    private var edgeBehaviorPhases: [CloudflareRulesetPhase] {
-        [
-            .dynamicRedirect,
-            .configSettings,
-            .origin,
-            .cacheSettings
-        ]
     }
 }
 
-private struct RulesPhaseDirectoryRow: View {
+private struct RulesPhaseRow: View {
+    let phase: CloudflareRulesetPhase
     let state: RulesPhaseState
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: state.phase.systemImage)
+            Image(systemName: phase.systemImage)
                 .font(.headline)
-                .foregroundStyle(iconTint)
+                .foregroundStyle(style.iconTint)
                 .frame(width: 22)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text(state.phase.title)
+                Text(phase.title)
                     .font(.subheadline.weight(.semibold))
-                Text(state.phase.subtitle)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                Text(phase.subtitle)
+                    .footnoteStyle()
 
-                if let ruleset = state.ruleset {
-                    Text("\(ruleset.rules.count) rules · \(ruleset.activeRuleCount) enabled")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else if let errorMessage = state.errorMessage {
-                    Text(errorMessage)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                } else {
-                    Text("Opens a dedicated phase view and loads this ruleset only.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                Group {
+                    if let ruleset = state.ruleset {
+                        Text("\(ruleset.rules.count) rules · \(ruleset.enabledRuleCount) enabled")
+                    } else if let errorMessage = state.errorMessage {
+                        Text(errorMessage)
+                    } else {
+                        Text("Opens a dedicated phase view and loads this ruleset only.")
+                    }
                 }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
             }
 
             Spacer(minLength: 0)
 
-            RulesBadgeView(title: badgeTitle, tint: badgeTint)
+            StatusBadge(title: style.badge, tint: style.badgeTint)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var badgeTitle: String {
-        if state.errorMessage != nil {
-            return "Error"
+    private var style: (badge: String, badgeTint: Color, iconTint: Color) {
+        switch state {
+        case .notLoaded:
+            ("On Demand", .blue, .secondary)
+        case .loaded(let ruleset?) where ruleset.rules.isEmpty == false:
+            ("Loaded", .green, .blue)
+        case .loaded:
+            ("Empty", .orange, .secondary)
+        case .failed:
+            ("Error", .red, .red)
         }
-        if let ruleset = state.ruleset {
-            return ruleset.rules.isEmpty ? "Empty" : "Loaded"
-        }
-        return "On Demand"
-    }
-
-    private var badgeTint: Color {
-        if state.errorMessage != nil {
-            return .red
-        }
-        if let ruleset = state.ruleset {
-            return ruleset.rules.isEmpty ? .orange : .green
-        }
-        return .blue
-    }
-
-    private var iconTint: Color {
-        if state.errorMessage != nil {
-            return .red
-        }
-        if state.ruleset != nil {
-            return .blue
-        }
-        return .secondary
     }
 }

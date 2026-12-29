@@ -1,13 +1,11 @@
 import SwiftUI
 
 struct PagesDeploymentLogsView: View {
-    @Environment(PagesDeploymentLogsViewModel.self) private var pagesDeploymentLogsViewModel
+    @Environment(PagesViewModel.self) private var pages
     let projectName: String
     let deployment: PagesDeployment
 
-    @State private var response: PagesDeploymentLogResponse?
-    @State private var isLoading = false
-    @State private var errorMessage: String?
+    @State private var loader = ScreenLoader<PagesDeploymentLogs>()
 
     var body: some View {
         List {
@@ -15,39 +13,27 @@ struct PagesDeploymentLogsView: View {
                 LabeledContent("ID", value: deployment.shortID ?? deployment.id)
                 LabeledContent("Environment", value: deployment.environmentTitle)
                 LabeledContent("Status", value: deployment.statusTitle)
-                if let total = response?.total {
-                    LabeledContent("Log Entries", value: total.formatted())
+                if let logs = loader.value {
+                    LabeledContent("Log Entries", value: logs.total.formatted())
                 }
             }
 
             Section("Logs") {
-                if isLoading && response == nil {
+                if loader.isLoadingInitially {
                     ProgressView("Loading Logs")
-                } else if let errorMessage {
+                } else if let errorMessage = loader.errorMessage {
                     Text(errorMessage)
                         .foregroundStyle(.secondary)
-                } else if let entries = response?.data, entries.isEmpty == false {
-                    ForEach(entries) { entry in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(alignment: .top, spacing: 12) {
-                                Text(entry.levelTitle)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(logLevelColor(entry.level))
-
-                                Spacer(minLength: 0)
-
-                                if let timestamp = entry.timestamp {
-                                    Text(timestamp.formatted(date: .omitted, time: .standard))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
+                } else if let lines = loader.value?.lines, lines.isEmpty == false {
+                    ForEach(lines) { line in
+                        VStack(alignment: .leading, spacing: 2) {
+                            if let timestamp = line.timestamp {
+                                Text(timestamp.formatted(date: .omitted, time: .standard))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
                             }
-
-                            Text(entry.displayMessage)
-                                .font(.system(.footnote, design: .monospaced))
-                                .textSelection(.enabled)
+                            CodeText(text: line.text)
                         }
-                        .padding(.vertical, 4)
                     }
                 } else {
                     Text("No deployment logs returned.")
@@ -57,39 +43,11 @@ struct PagesDeploymentLogsView: View {
         }
         .navigationTitle("Deployment Logs")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: deployment.id) {
-            await loadLogs()
-        }
-        .refreshable {
-            await loadLogs()
-        }
+        .task { await load() }
+        .refreshable { await load() }
     }
 
-    private func loadLogs() async {
-        isLoading = true
-        defer { isLoading = false }
-
-        do {
-            response = try await pagesDeploymentLogsViewModel.loadPagesDeploymentLogs(
-                projectName: projectName,
-                deploymentID: deployment.id
-            )
-            errorMessage = nil
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    private func logLevelColor(_ level: String?) -> Color {
-        switch level?.lowercased() {
-        case "error", "fatal":
-            .red
-        case "warn", "warning":
-            .orange
-        case "debug":
-            .blue
-        default:
-            .secondary
-        }
+    private func load() async {
+        await loader.load { try await pages.loadLogs(projectName: projectName, deploymentID: deployment.id) }
     }
 }

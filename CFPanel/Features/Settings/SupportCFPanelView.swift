@@ -16,10 +16,6 @@ struct SupportCFPanelView: View {
         return "\(resolvedVersion) (\(build))"
     }
 
-    private var bundleIdentifier: String {
-        Bundle.main.bundleIdentifier ?? "org.zhaohe.CFPanel"
-    }
-
     var body: some View {
         List {
             Section {
@@ -42,8 +38,7 @@ struct SupportCFPanelView: View {
                             .foregroundStyle(.primary)
 
                         Text("Support is optional. The goal is sustainable maintenance, not paywalls or feature unlocks.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .footnoteStyle()
                     }
 
                     LazyVGrid(
@@ -87,18 +82,15 @@ struct SupportCFPanelView: View {
                 .buttonStyle(.plain)
 
                 Text("You can also help by sharing CFPanel, filing useful feedback, starring the project, or leaving an App Store review.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .footnoteStyle()
             }
 
             Section("Notice") {
                 Text("CFPanel is an independent third-party client built for the Cloudflare ecosystem using Cloudflare's public APIs. Cloudflare names and product marks belong to Cloudflare, Inc.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .footnoteStyle()
 
                 Text("CFPanel exists in part because Cloudflare has made powerful infrastructure tools accessible to a much wider range of developers and teams.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .footnoteStyle()
             }
 
             Section("Version") {
@@ -171,8 +163,7 @@ private struct SupportLinkRow: View {
                     .font(.body.weight(.medium))
 
                 Text(detail)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .footnoteStyle()
             }
 
             Spacer(minLength: 12)

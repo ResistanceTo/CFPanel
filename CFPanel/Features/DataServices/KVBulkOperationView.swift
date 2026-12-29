@@ -1,169 +1,104 @@
 import SwiftUI
 
 struct KVBulkOperationView: View {
-    @Environment(KVViewModel.self) private var kvViewModel
+    @Environment(DataServicesViewModel.self) private var services
     @Environment(\.dismiss) private var dismiss
-    @AppStorage(DangerousOperationsSettings.advancedModeStorageKey) private var isAdvancedDangerousModeEnabled = false
+    @AppStorage(DangerousOperationsSettings.advancedModeStorageKey) private var isDangerousModeEnabled = false
 
-    let namespaceID: String
-    let namespaceTitle: String
-    let draft: KVBulkDraft
+    let namespace: KVNamespace
+    let mode: KVBulkMode
     let onCompleted: () -> Void
 
-    @State private var payload: String
-    @State private var isPerforming = false
-    @State private var statusMessage: String?
-    @State private var isConfirmingBulkDelete = false
+    @State private var payload = ""
+    @State private var action = ScreenAction()
+    @State private var isConfirmingDeletion = false
 
-    init(
-        namespaceID: String,
-        namespaceTitle: String,
-        draft: KVBulkDraft,
-        onCompleted: @escaping () -> Void
-    ) {
-        self.namespaceID = namespaceID
-        self.namespaceTitle = namespaceTitle
-        self.draft = draft
-        self.onCompleted = onCompleted
-        _payload = State(initialValue: draft.payload)
+    private var isAllowed: Bool {
+        mode == .write || isDangerousModeEnabled
     }
 
     var body: some View {
-        Form {
-            Section("Namespace") {
-                LabeledContent("Namespace", value: namespaceTitle)
-            }
-
-            Section(draft.mode == .write ? "Bulk Write JSON" : "Keys") {
-                TextEditor(text: $payload)
-                    .font(.system(.body, design: .monospaced))
-                    .frame(minHeight: 260)
-
-                Text(draft.mode.helpText)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-
-            if let statusMessage {
-                Section("Status") {
-                    Text(statusMessage)
-                        .foregroundStyle(.secondary)
+        NavigationStack {
+            Form {
+                Section("Namespace") {
+                    LabeledContent("Namespace", value: namespace.title)
                 }
-            }
-        }
-        .navigationTitle(draft.mode.title)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button("Close") {
-                    dismiss()
-                }
-            }
 
-            ToolbarItem(placement: .confirmationAction) {
-                Button(draft.mode.actionTitle) {
-                    if draft.mode == .delete {
-                        isConfirmingBulkDelete = true
-                    } else {
-                        Task {
-                            await perform()
-                        }
+                Section(mode == .write ? "Bulk Write JSON" : "Keys") {
+                    TextEditor(text: $payload)
+                        .font(.system(.body, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .frame(minHeight: 260)
+
+                    Text(mode.helpText)
+                        .footnoteStyle()
+
+                    if isAllowed == false {
+                        Text("Enable Advanced Dangerous Mode in Settings before bulk deleting keys.")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
                     }
                 }
-                .disabled(
-                    isPerforming
-                        || payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        || (draft.mode == .delete && isAdvancedDangerousModeEnabled == false)
-                )
+
+                MessageSection(message: action.message)
+            }
+            .navigationTitle(mode.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(mode.actionTitle) {
+                        switch mode {
+                        case .write: Task { await write() }
+                        case .delete: isConfirmingDeletion = true
+                        }
+                    }
+                    .disabled(action.isRunning || payload.trimmed.isEmpty || isAllowed == false)
+                }
             }
         }
+        .interactiveDismissDisabled(action.isRunning)
         .countdownConfirmationDialog(
             "Bulk delete KV keys?",
-            isPresented: $isConfirmingBulkDelete,
-            message: isAdvancedDangerousModeEnabled
-                ? bulkDeleteConfirmationMessage
-                : "Enable Advanced Dangerous Mode in Settings before bulk deleting keys.",
+            isPresented: $isConfirmingDeletion,
+            message: DangerousOperationMessage.destructive(
+                resource: "KV keys",
+                name: "\(payload.trimmedLines.count) keys",
+                scope: namespace.title,
+                impact: "Cloudflare will remove every listed key from the namespace. Reads for those keys can start failing immediately."
+            ),
             actionTitle: "Delete Keys"
         ) {
-            Task {
-                await perform()
-            }
+            Task { await delete() }
         }
     }
 
-    private var bulkDeleteKeyCount: Int {
-        payload
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { $0.isEmpty == false }
-            .count
-    }
-
-    private var bulkDeleteConfirmationMessage: String {
-        let keyCount = bulkDeleteKeyCount
-        return DangerousOperationMessage.destructive(
-            resource: "KV keys",
-            name: "\(keyCount) keys",
-            scope: namespaceTitle,
-            impact: "Cloudflare will remove every listed key from the namespace. Reads for those keys can start failing immediately."
-        )
-    }
-
-    private func perform() async {
-        isPerforming = true
-        defer { isPerforming = false }
-
-        do {
-            switch draft.mode {
-            case .write:
-                let entries = try parseBulkEntries(payload)
-                try KVOperationLimits.validateBulkWriteEntries(entries)
-                let result = try await kvViewModel.bulkWriteKVValues(namespaceID: namespaceID, entries: entries)
-                statusMessage = bulkStatusMessage(prefix: "Bulk write completed", result: result)
-            case .delete:
-                let keys = payload
-                    .split(whereSeparator: \.isNewline)
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { $0.isEmpty == false }
-                guard isAdvancedDangerousModeEnabled else {
-                    throw CloudflareAPIError.api("Enable Advanced Dangerous Mode in Settings before bulk deleting keys.")
-                }
-                try KVOperationLimits.validateBulkDeleteKeys(keys)
-                try await DangerousActionAuthorizer.authorize(
-                    reason: "Confirm bulk deletion of \(keys.count) KV keys."
-                )
-                let result = try await kvViewModel.bulkDeleteKVValues(namespaceID: namespaceID, keys: keys)
-                statusMessage = bulkStatusMessage(prefix: "Bulk delete completed", result: result)
-            }
-
+    private func write() async {
+        await action.run {
+            let result = try await services.bulkWrite(KVBulkMode.entries(from: payload), in: namespace)
             onCompleted()
-        } catch {
-            statusMessage = error.localizedDescription
+            return summary("Bulk write completed", result: result)
         }
     }
 
-    private func parseBulkEntries(_ rawValue: String) throws -> [KVBulkWriteEntry] {
-        try KVOperationLimits.validateBulkWritePayload(rawValue)
-
-        guard let data = rawValue.data(using: .utf8) else {
-            throw CloudflareAPIError.api("Bulk write payload must be valid UTF-8 JSON.")
-        }
-
-        do {
-            return try JSONDecoder().decode([KVBulkWriteEntry].self, from: data)
-        } catch {
-            throw CloudflareAPIError.api("Bulk write payload must be a valid JSON array of KV entries.")
+    private func delete() async {
+        await action.run {
+            let result = try await services.bulkDelete(KVBulkMode.keys(from: payload), in: namespace)
+            onCompleted()
+            return summary("Bulk delete completed", result: result)
         }
     }
 
-    private func bulkStatusMessage(prefix: String, result: KVBulkMutationResult) -> String {
-        var parts = [prefix]
-        if let successfulKeyCount = result.successfulKeyCount {
-            parts.append("\(successfulKeyCount) succeeded")
-        }
-        if let unsuccessfulKeys = result.unsuccessfulKeys, unsuccessfulKeys.isEmpty == false {
-            parts.append("\(unsuccessfulKeys.count) failed")
-        }
-        return parts.joined(separator: " · ")
+    private func summary(_ prefix: String, result: KVBulkResult) -> String {
+        [
+            prefix,
+            result.successfulKeyCount.map { "\($0) succeeded" },
+            result.unsuccessfulKeys.flatMap { $0.isEmpty ? nil : "\($0.count) failed" }
+        ]
+        .compactMap(\.self)
+        .joined(separator: " · ")
     }
 }

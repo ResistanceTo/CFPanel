@@ -26,63 +26,26 @@ Important trust model:
 
 ## Repository Shape
 
-Top-level structure:
-
-- `CFPanel/`: app source.
-- `CFPanel.xcodeproj/`: Xcode project.
-- `CFPanel/App/Architecture.md`: high-level architecture notes.
+- `CFPanel/`: app source. The structure is described in `CFPanel/App/Architecture.md`.
+- `CFPanelTests/`: unit tests (Swift Testing). `StubServer` answers in place of Cloudflare.
+- `CFPanel.xcodeproj/`: Xcode project. Folders are synchronized, so new files need no project change.
 - `dev.md`: product vision, privacy model, App Store positioning.
-- `OPTIMIZATION_TASKS.md`: ad hoc optimization notes.
-
-Source structure inside `CFPanel/`:
-
-- `App/`: app shell, composition root, root navigation, shared view-model wiring.
-- `App/Root/`: app entry and root UI shell.
-- `App/ViewModels/`: app-level and feature-support view models.
-- `App/ViewModels/Stores/`: shared observable state stores.
-- `App/ViewModels/Support/`: shell actions, request context, load-state helpers.
-- `Core/Networking/`: Cloudflare API transport and endpoint extensions.
-- `Core/Storage/`: Keychain and preference persistence.
-- `Domain/Models/`: domain models and UI-safe value projections.
-- `Features/`: SwiftUI feature folders by product area.
-- `Assets.xcassets/`: app icons and bundled image assets.
-
-Feature folders currently include:
-
-- `Authentication`
-- `Monitor`
-- `Sites`
-- `DNS`
-- `Mail`
-- `Pages`
-- `Workers`
-- `DataServices`
-- `Rules`
-- `Security`
-- `Settings`
-- `Account`
-- `PanicCenter`
-- `Common`
+- `docs/upgrade-plan.md`: plan for version 2.0.
 
 ## Architecture Summary
 
-CFPanel uses a lightweight SwiftUI + Observation architecture.
+SwiftUI and Observation. `AppContainer` is the composition root.
 
-Core ideas:
+- `Workspace` owns the session and the selected zone. All zone and account requests go through it, so that
+  responses never show up under the wrong site.
+- Each product area has one view model, which owns its state. There are no global stores.
+- `AppModel` is the app shell: selected tab and global alert. Features reach it through `AppShellActions`.
 
-- SwiftUI is the primary UI layer.
-- `@Observable` types are preferred for mutable UI state.
-- `AppContainer` is the composition root.
-- `AppModel` is the shell model, not the business-state dump.
-- Feature views should depend on feature-specific view models or stores.
-- Business state is distributed across focused stores rather than centralized in one giant object.
+Do not:
 
-Important architectural boundaries:
-
-- Do not turn `AppModel` into a catch-all service locator.
-- Put Cloudflare request orchestration in feature view models or dedicated services.
-- Use shared stores only when state is genuinely cross-feature.
-- Use shell action bridges for alerts, logging, and navigation concerns.
+- Turn `AppModel` or `Workspace` into a catch-all. Feature state belongs to the feature's view model.
+- Call `CloudflareAPI` from views.
+- Add properties to a view model that only forward to another object.
 
 ## Authentication Model
 
@@ -93,19 +56,19 @@ There are two main auth paths:
 
 Authentication code lives primarily in:
 
-- `CFPanel/Features/Authentication/AuthenticationView.swift`
-- `CFPanel/Features/Authentication/AuthenticationViewModel.swift`
-- `CFPanel/Features/Authentication/OAuthSessionStore.swift`
-- `CFPanel/Features/Authentication/OAuthScopeCatalog.swift`
-- `CFPanel/Features/Authentication/OAuthCoordinator.swift`
-- `CFPanel/Features/Authentication/CredentialPersistenceService.swift`
-- `CFPanel/Features/Authentication/AuthenticatedWorkspaceLoader.swift`
+- `AuthenticationView.swift` and `AuthenticationViewModel.swift`
+- `CredentialStore.swift`: the saved session
+- `OAuthClient.swift`, `OAuthAuthorizer.swift`, `OAuthTokenManager.swift`: the OAuth flow and its tokens
+- `OAuthScopeCatalog.swift`: the scopes CFPanel asks for
+
+All of them are in `CFPanel/Features/Authentication/`.
 
 Rules for auth-related changes:
 
 - Treat all credential handling as security-sensitive.
 - Tokens belong in Keychain, not plain preferences.
-- Non-secret UI preferences may use `@CloudStorage`.
+- Never log tokens, authorization codes, or identities.
+- Credentials saved by released versions must stay readable. `CredentialStoreTests` covers their formats.
 - Do not guess Cloudflare OAuth scope IDs.
 - When adjusting OAuth scopes, verify against Cloudflare `/oauth/scopes` output or official docs.
 - Prefer exposing only the scopes CFPanel actually uses.
@@ -118,8 +81,9 @@ The shared API surface is `CloudflareAPI` in `Core/Networking/`.
 
 Pattern:
 
-- Endpoint groups are split into extensions like `CloudflareAPI+DNS.swift`, `CloudflareAPI+Pages.swift`, `CloudflareAPI+Workers.swift`, etc.
-- Transport, retries, authorization, and decoding live in `CloudflareAPI+Transport.swift`.
+- Endpoint groups are extensions in `Core/Networking/Endpoints/`.
+- `Endpoint` builds and encodes URLs. Pass raw names, and never encode a path by hand.
+- Use `fetchAll` only for lists that document pagination in the API reference, and `fetchList` for the others.
 
 When editing networking code:
 
@@ -134,7 +98,7 @@ When editing networking code:
 The intended storage model is:
 
 - Secrets: Keychain.
-- Non-secret synced preferences: `@CloudStorage` / iCloud KVS.
+- Non-secret preferences: `@AppStorage`, on this device only.
 - Cloudflare operational data: memory only unless there is a very strong reason otherwise.
 
 Do not:
@@ -181,8 +145,12 @@ Recent UI direction around auth:
 ## Build and Tooling Notes
 
 - Main Xcode project: `CFPanel.xcodeproj`
-- Main target/scheme: `CFPanel`
-- Stack: Swift 5.9+, SwiftUI, async/await, Observation
+- Schemes and targets: `CFPanel` (app) and `CFPanelTests` (run with the `CFPanel` scheme)
+- Stack: Swift 6 language mode, main-actor isolation by default, SwiftUI, Observation. No dependencies.
+
+```bash
+xcodebuild -project CFPanel.xcodeproj -scheme CFPanel -destination 'platform=iOS Simulator,name=iPhone 17 Pro' test
+```
 
 When using shell commands in this repository, local project convention prefers prefixing commands with `rtk`.
 
@@ -198,19 +166,20 @@ When onboarding into the codebase, start with:
 
 1. `dev.md`
 2. `CFPanel/App/Architecture.md`
-3. `CFPanel/App/AppContainer.swift`
-4. `CFPanel/Features/Authentication/AuthenticationViewModel.swift`
-5. `CFPanel/Core/Networking/CloudflareAPI+Transport.swift`
+3. `CFPanel/App/Workspace/Workspace.swift`
+4. `CFPanel/Core/Networking/CloudflareAPI.swift`
+5. `CFPanel/Features/Authentication/AuthenticationViewModel.swift`
 
 ## Safe Change Strategy
 
 For most changes:
 
 1. Identify the feature folder first.
-2. Confirm whether state lives in a feature view model, a shared store, or a dedicated service.
+2. Confirm that the state lives in the feature's view model.
 3. Check whether the behavior is zone-scoped, account-scoped, or shell-scoped.
 4. If touching OAuth or permissions, verify real Cloudflare scope IDs before editing.
 5. Prefer small, local changes over broad architectural rewrites.
+6. Run the tests. Add one for every bug you fix.
 
 ## Special Warnings
 

@@ -41,15 +41,20 @@ enum DangerousOperationMessage {
         ].joined(separator: "\n")
     }
 
-    static func changeNotice(resource: String, from oldValue: String, to newValue: String) -> String {
-        "\(resource) updated: \(oldValue) -> \(newValue)."
+    /// Describes a change after it happened. `oldValue` is nil when it was not known.
+    static func changeNotice(resource: String, from oldValue: String?, to newValue: String) -> String {
+        "\(resource) updated: \(oldValue.map { "\($0) -> " } ?? "")\(newValue)."
     }
 
-    static func changeNotice(resource: String, from oldValue: Bool, to newValue: Bool) -> String {
+    static func changeNotice(resource: String, from oldValue: Bool?, to newValue: Bool) -> String {
         changeNotice(
             resource: resource,
-            from: oldValue ? "Enabled" : "Disabled",
-            to: newValue ? "Enabled" : "Disabled"
+            from: oldValue.map(title(for:)),
+            to: title(for: newValue)
         )
+    }
+
+    private static func title(for isEnabled: Bool) -> String {
+        String(localized: isEnabled ? "Enabled" : "Disabled")
     }
 }

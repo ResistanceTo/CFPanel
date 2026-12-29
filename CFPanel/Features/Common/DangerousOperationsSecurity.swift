@@ -1,46 +1,32 @@
 import Foundation
-#if canImport(LocalAuthentication)
 import LocalAuthentication
-#endif
 
 enum DangerousOperationsSettings {
-    // Keep this local to the device. Syncing the switch would expose delete UI on other trusted devices.
+    /// Kept on this device. Syncing it would reveal delete controls on other trusted devices.
     static let advancedModeStorageKey = "advanced_dangerous_mode_enabled"
 }
 
-/// Thrown when the user dismisses the Face ID / passcode prompt. Keeps the system message so
-/// inline error text is unchanged, but lets the global alert treat it as a silent cancellation.
-nonisolated struct DangerousActionCancelled: LocalizedError {
-    let message: String
-
-    var errorDescription: String? { message }
-}
+/// Thrown when the user dismisses the Face ID or passcode prompt.
+nonisolated struct DangerousActionCancelled: Error {}
 
 enum DangerousActionAuthorizer {
-    @MainActor
+    /// Requires Face ID, Touch ID, or the device passcode.
     static func authorize(reason: String) async throws {
-#if canImport(LocalAuthentication)
         let context = LAContext()
-        context.localizedCancelTitle = "Cancel"
-
-        var error: NSError?
-        let policy: LAPolicy = .deviceOwnerAuthentication
-        guard context.canEvaluatePolicy(policy, error: &error) else {
+        var policyError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &policyError) else {
             throw CloudflareAPIError.api(
-                error?.localizedDescription
+                policyError?.localizedDescription
                     ?? "Device authentication is unavailable. Configure Face ID, Touch ID, or a device passcode before using dangerous operations."
             )
         }
 
         do {
-            _ = try await context.evaluatePolicy(policy, localizedReason: reason)
+            guard try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) else {
+                throw DangerousActionCancelled()
+            }
         } catch let error as LAError where [.userCancel, .appCancel, .systemCancel].contains(error.code) {
-            throw DangerousActionCancelled(message: error.localizedDescription)
-        } catch {
-            throw CloudflareAPIError.api(error.localizedDescription)
+            throw DangerousActionCancelled()
         }
-#else
-        throw CloudflareAPIError.api("Device authentication is unavailable in this build.")
-#endif
     }
 }

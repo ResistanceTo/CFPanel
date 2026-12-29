@@ -6,13 +6,12 @@ nonisolated struct KVNamespace: Identifiable, Hashable, Decodable, Sendable {
     let supportsURLEncoding: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case id
-        case title
+        case id, title
         case supportsURLEncoding = "supports_url_encoding"
     }
 }
 
-nonisolated struct KVNamespaceKey: Identifiable, Hashable, Decodable, Sendable {
+nonisolated struct KVKey: Identifiable, Hashable, Decodable, Sendable {
     let name: String
     let expiration: Int?
     let metadata: JSONValue?
@@ -20,68 +19,79 @@ nonisolated struct KVNamespaceKey: Identifiable, Hashable, Decodable, Sendable {
     var id: String { name }
 
     var expirationDate: Date? {
-        guard let expiration else { return nil }
-        return Date(timeIntervalSince1970: TimeInterval(expiration))
+        expiration.map { Date(timeIntervalSince1970: TimeInterval($0)) }
     }
 
     var metadataSummary: String? {
-        guard let metadata else { return nil }
-        switch metadata {
-        case .object(let object):
-            if object.isEmpty {
-                return "Metadata configured"
-            }
-            return object.keys.sorted().joined(separator: ", ")
-        case .array(let array):
-            return array.isEmpty ? "Metadata configured" : "\(array.count) metadata items"
-        case .string(let value):
-            return value
-        case .number(let value):
-            return value.formatted()
-        case .bool(let value):
-            return value ? "true" : "false"
-        case .null:
-            return nil
+        guard let metadata, metadata != .null else { return nil }
+        return metadata.inlineSummary?.nonEmpty ?? "Metadata configured"
+    }
+}
+
+nonisolated struct KVKeyPage: Sendable {
+    var keys: [KVKey]
+    var nextCursor: String?
+}
+
+nonisolated enum KVExpiration: Equatable, Sendable {
+    case date(Date)
+    case ttl(seconds: Int)
+
+    var queryItem: URLQueryItem {
+        switch self {
+        case .date(let date):
+            URLQueryItem(name: "expiration", value: String(Int(date.timeIntervalSince1970)))
+        case .ttl(let seconds):
+            URLQueryItem(name: "expiration_ttl", value: String(seconds))
         }
     }
 }
 
-nonisolated struct KVNamespaceKeyPage: Sendable {
-    let keys: [KVNamespaceKey]
-    let nextCursor: String?
-
-    var hasMore: Bool {
-        nextCursor?.isEmpty == false
-    }
-}
-
-nonisolated struct KVValueSnapshot: Identifiable, Hashable, Sendable {
+nonisolated struct KVValueSnapshot: Hashable, Sendable {
     static let previewByteLimit = 256 * 1024
 
-    let keyName: String
     let value: String
-    let isValueTruncated: Bool
+    let isTruncated: Bool
     let isBinary: Bool
     let expiration: Date?
     let metadata: JSONValue?
     let contentType: String?
     let byteCount: Int
 
-    var id: String { keyName }
-
-    var contentTypeTitle: String {
-        guard let contentType, contentType.isEmpty == false else { return "unknown" }
-        return contentType
+    init(data: Data, metadata: JSONValue?, contentType: String?, expiration: Date?) {
+        let text = Self.previewText(from: data)
+        value = text ?? "<binary payload: \(data.count) bytes>"
+        isTruncated = data.count > Self.previewByteLimit
+        isBinary = text == nil
+        byteCount = data.count
+        self.expiration = expiration
+        self.metadata = metadata == .null ? nil : metadata
+        self.contentType = contentType
     }
 
-    var valuePreviewTitle: String {
+    /// Only a complete text value can be edited without losing data.
+    var isEditable: Bool {
+        isBinary == false && isTruncated == false
+    }
+
+    var previewTitle: String {
         if isBinary {
             return "Binary payload"
         }
-        if isValueTruncated {
-            return "Preview limited to \(Self.previewByteLimit / 1024) KB"
+        return isTruncated ? "Preview limited to \(Self.previewByteLimit / 1024) KB" : "Full value"
+    }
+
+    /// Cutting at a fixed size can split the last character, which must not make text look binary.
+    private static func previewText(from data: Data) -> String? {
+        guard data.count > previewByteLimit else {
+            return String(data: data, encoding: .utf8)
         }
-        return "Full value"
+        for droppedBytes in 0 ... 3 {
+            if let text = String(data: data.prefix(previewByteLimit - droppedBytes), encoding: .utf8) {
+                return text
+            }
+        }
+        return nil
     }
 }
 
@@ -93,15 +103,12 @@ nonisolated struct KVBulkWriteEntry: Hashable, Codable, Sendable {
     let metadata: JSONValue?
 
     enum CodingKeys: String, CodingKey {
-        case key
-        case value
-        case expiration
+        case key, value, expiration, metadata
         case expirationTTL = "expiration_ttl"
-        case metadata
     }
 }
 
-nonisolated struct KVBulkMutationResult: Decodable, Sendable {
+nonisolated struct KVBulkResult: Decodable, Sendable {
     let successfulKeyCount: Int?
     let unsuccessfulKeys: [String]?
 

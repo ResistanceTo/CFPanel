@@ -5,15 +5,11 @@ nonisolated struct PagesProject: Identifiable, Decodable, Sendable {
     let name: String
     let subdomain: String?
     let productionBranch: String?
-    let createdOn: Date?
     let canonicalDeployment: PagesDeployment?
 
     enum CodingKeys: String, CodingKey {
-        case id
-        case name
-        case subdomain
+        case id, name, subdomain
         case productionBranch = "production_branch"
-        case createdOn = "created_on"
         case canonicalDeployment = "canonical_deployment"
     }
 
@@ -22,80 +18,82 @@ nonisolated struct PagesProject: Identifiable, Decodable, Sendable {
     }
 
     var lastDeploymentDate: Date? {
-        canonicalDeployment?.modifiedOn ?? canonicalDeployment?.createdOn
+        canonicalDeployment?.lastActivity
     }
 
-    var hasProductionDeployment: Bool {
-        canonicalDeployment != nil
+    var isHealthy: Bool {
+        canonicalDeployment?.health == .healthy
     }
 
-    var deploymentRecencyText: String? {
-        guard let lastDeploymentDate else { return nil }
-        return lastDeploymentDate.formatted(.relative(presentation: .named))
+    var badgeText: String {
+        guard let canonicalDeployment else { return "Missing" }
+        return canonicalDeployment.health == .healthy ? "Live" : canonicalDeployment.health.title
     }
+}
 
-    var isDeploymentHealthy: Bool {
-        canonicalDeployment?.latestStage?.isHealthy ?? false
-    }
+nonisolated enum PagesDeploymentHealth: Sendable {
+    case healthy
+    case inProgress
+    case failed
+    case unknown
 
-    var isDeploymentInProgress: Bool {
-        canonicalDeployment?.latestStage?.isInProgress ?? false
-    }
-
-    var isDeploymentFailing: Bool {
-        canonicalDeployment?.latestStage?.isFailure ?? false
-    }
-
-    var deploymentBadgeText: String {
-        if hasProductionDeployment == false {
-            return "Missing"
+    var title: String {
+        switch self {
+        case .healthy: "Healthy"
+        case .inProgress: "Building"
+        case .failed: "Failed"
+        case .unknown: "Unknown"
         }
-        if isDeploymentFailing {
-            return "Failed"
-        }
-        if isDeploymentInProgress {
-            return "Building"
-        }
-        if isDeploymentHealthy {
-            return "Live"
-        }
-        return "Unknown"
     }
 }
 
 nonisolated struct PagesDeployment: Identifiable, Decodable, Sendable {
     let id: String
-    let url: String?
-    let aliases: [String]?
-    let environment: String?
     let shortID: String?
+    let url: String?
+    let environment: String?
     let createdOn: Date?
     let modifiedOn: Date?
-    let latestStage: PagesDeploymentStage?
+    let latestStage: Stage?
 
     enum CodingKeys: String, CodingKey {
-        case id
-        case url
-        case aliases
-        case environment
+        case id, url, environment
         case shortID = "short_id"
         case createdOn = "created_on"
         case modifiedOn = "modified_on"
         case latestStage = "latest_stage"
     }
 
+    nonisolated struct Stage: Decodable, Sendable {
+        let name: String?
+        let status: String?
+
+        var displayText: String {
+            [name?.nonEmpty?.humanized, status?.nonEmpty?.humanized ?? "Unknown"]
+                .compactMap(\.self)
+                .joined(separator: " • ")
+        }
+
+        var health: PagesDeploymentHealth {
+            switch status?.trimmed.lowercased() {
+            case "success", "active", "deployed", "complete", "completed":
+                .healthy
+            case "queued", "pending", "idle", "building", "initializing", "deploying", "running", "in_progress":
+                .inProgress
+            case "failure", "failed", "error", "errored", "canceled", "cancelled":
+                .failed
+            default:
+                .unknown
+            }
+        }
+    }
+
     var health: PagesDeploymentHealth {
-        guard let latestStage else { return .unknown }
-        if latestStage.isFailure {
-            return .failed
-        }
-        if latestStage.isInProgress {
-            return .inProgress
-        }
-        if latestStage.isHealthy {
-            return .healthy
-        }
-        return .unknown
+        latestStage?.health ?? .unknown
+    }
+
+    var lastActivity: Date? {
+        modifiedOn ?? createdOn
     }
 
     var statusTitle: String {
@@ -103,162 +101,80 @@ nonisolated struct PagesDeployment: Identifiable, Decodable, Sendable {
     }
 
     var environmentTitle: String {
-        environment?.replacingOccurrences(of: "_", with: " ").localizedCapitalized ?? "Unknown"
+        environment?.nonEmpty?.humanized ?? "Unknown"
+    }
+
+    var isProduction: Bool {
+        environment?.lowercased() == "production"
     }
 
     var canRollback: Bool {
-        environment?.lowercased() == "production" && health == .healthy
-    }
-}
-
-nonisolated enum PagesDeploymentHealth: String, Sendable {
-    case healthy
-    case inProgress
-    case failed
-    case unknown
-}
-
-nonisolated struct PagesDeploymentStage: Decodable, Sendable {
-    let name: String?
-    let status: String?
-    let startedOn: Date?
-    let endedOn: Date?
-
-    enum CodingKeys: String, CodingKey {
-        case name
-        case status
-        case startedOn = "started_on"
-        case endedOn = "ended_on"
+        isProduction && health == .healthy
     }
 
-    var displayText: String {
-        let normalizedStatus = status?.replacingOccurrences(of: "_", with: " ").capitalized ?? "Unknown"
-        if let name, name.isEmpty == false {
-            return "\(name.capitalized) • \(normalizedStatus)"
-        }
-        return normalizedStatus
+    var destination: URL? {
+        url.flatMap { URL(string: $0.hasPrefix("http") ? $0 : "https://\($0)") }
     }
-
-    var normalizedStatus: String {
-        status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-    }
-
-    var isHealthy: Bool {
-        ["success", "active", "deployed", "complete", "completed"].contains(normalizedStatus)
-    }
-
-    var isInProgress: Bool {
-        ["queued", "pending", "building", "initializing", "deploying", "running", "in_progress"]
-            .contains(normalizedStatus)
-    }
-
-    var isFailure: Bool {
-        ["failure", "failed", "error", "errored", "canceled", "cancelled"].contains(normalizedStatus)
-    }
-}
-
-nonisolated enum PagesOperationalNoteSeverity: String, Sendable {
-    case critical
-    case warning
-    case info
-}
-
-nonisolated struct PagesOperationalNote: Identifiable, Equatable, Sendable {
-    let severity: PagesOperationalNoteSeverity
-    let title: String
-    let message: String
-
-    var id: String { "\(severity.rawValue)-\(title)" }
 }
 
 nonisolated struct PagesEnvironmentSummary: Sendable {
     let title: String
-    let deployments: [PagesDeployment]
+    let latestDeployment: PagesDeployment?
+    let healthyCount: Int
+    let failedCount: Int
+    let inProgressCount: Int
 
-    var latestDeployment: PagesDeployment? {
-        deployments.first
-    }
-
-    var healthyCount: Int {
-        deployments.filter { $0.health == .healthy }.count
-    }
-
-    var failedCount: Int {
-        deployments.filter { $0.health == .failed }.count
-    }
-
-    var inProgressCount: Int {
-        deployments.filter { $0.health == .inProgress }.count
+    /// `deployments` must be sorted from newest to oldest.
+    init(title: String, deployments: [PagesDeployment]) {
+        self.title = title
+        latestDeployment = deployments.first
+        healthyCount = deployments.count { $0.health == .healthy }
+        failedCount = deployments.count { $0.health == .failed }
+        inProgressCount = deployments.count { $0.health == .inProgress }
     }
 
     var badgeText: String {
-        guard let latestDeployment else { return "Missing" }
-
-        switch latestDeployment.health {
-        case .healthy:
-            return "Healthy"
-        case .inProgress:
-            return "Building"
-        case .failed:
-            return "Failed"
-        case .unknown:
-            return "Unknown"
-        }
+        latestDeployment?.health.title ?? "Missing"
     }
 
     var statusText: String {
-        guard let latestDeployment else { return "No deployment history" }
-        return latestDeployment.statusTitle
+        latestDeployment?.statusTitle ?? "No deployment history"
     }
 
-    var updatedText: String? {
-        guard let date = latestDeployment?.modifiedOn ?? latestDeployment?.createdOn else { return nil }
-        return date.formatted(.relative(presentation: .named))
-    }
-
-    var operationalNotes: [PagesOperationalNote] {
-        guard deployments.isEmpty == false else {
+    var operationalNotes: [OperationalNote] {
+        let environment = title.lowercased()
+        guard let latestDeployment else {
             return [
-                PagesOperationalNote(
+                OperationalNote(
                     severity: .warning,
-                    title: "No \(title.lowercased()) deployments",
-                    message: "Cloudflare did not return any \(title.lowercased()) deployment history."
+                    title: "No \(environment) deployments",
+                    message: "Cloudflare did not return any \(environment) deployment history."
                 )
             ]
         }
 
-        var notes: [PagesOperationalNote] = []
-
-        if let latestDeployment, latestDeployment.health == .failed {
-            notes.append(
-                PagesOperationalNote(
-                    severity: .critical,
-                    title: "\(title) deployment failed",
-                    message: "The latest \(title.lowercased()) deployment is not healthy and needs attention."
-                )
-            )
+        var notes: [OperationalNote] = []
+        if latestDeployment.health == .failed {
+            notes.append(OperationalNote(
+                severity: .critical,
+                title: "\(title) deployment failed",
+                message: "The latest \(environment) deployment is not healthy and needs attention."
+            ))
         }
-
         if healthyCount == 0, failedCount > 0 {
-            notes.append(
-                PagesOperationalNote(
-                    severity: .warning,
-                    title: "No healthy \(title.lowercased()) deployment",
-                    message: "Every visible \(title.lowercased()) deployment is either failed, building, or unknown."
-                )
-            )
+            notes.append(OperationalNote(
+                severity: .warning,
+                title: "No healthy \(environment) deployment",
+                message: "Every visible \(environment) deployment is either failed, building, or unknown."
+            ))
         }
-
         if inProgressCount > 0 {
-            notes.append(
-                PagesOperationalNote(
-                    severity: .info,
-                    title: "\(title) deployment in progress",
-                    message: "Cloudflare is still processing at least one \(title.lowercased()) deployment."
-                )
-            )
+            notes.append(OperationalNote(
+                severity: .info,
+                title: "\(title) deployment in progress",
+                message: "Cloudflare is still processing at least one \(environment) deployment."
+            ))
         }
-
         return notes
     }
 }

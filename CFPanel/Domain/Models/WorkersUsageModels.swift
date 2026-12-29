@@ -1,49 +1,37 @@
 import Foundation
 
 nonisolated struct WorkersUsageSnapshot: Sendable {
+    /// Daily request limit of the Workers Free plan.
+    static let freeDailyRequests = 100_000
+
     let requestsToday: Int
-    let requestsMonth: Int
-    let errorsMonth: Int
-    let subrequestsMonth: Int
-    let cpuTimeTodayUs: Double?
-    let cpuTimeMonthUs: Double?
-    let cpuP50Us: Double?
-    let cpuP99Us: Double?
+    let requestsThisMonth: Int
+    let errorsThisMonth: Int
+    let subrequestsThisMonth: Int
+    let cpuMillisecondsToday: Double
+    let medianCPUMilliseconds: Double?
 
-    static let empty = WorkersUsageSnapshot(
-        requestsToday: 0,
-        requestsMonth: 0,
-        errorsMonth: 0,
-        subrequestsMonth: 0,
-        cpuTimeTodayUs: nil,
-        cpuTimeMonthUs: nil,
-        cpuP50Us: nil,
-        cpuP99Us: nil
-    )
+    init(usage: WorkersUsagePayload.Account) {
+        let month = (usage.month ?? []).compactMap(\.sum)
+        let today = (usage.today ?? []).compactMap(\.sum)
 
-    var requestQuotaEstimate: Int {
-        100_000
+        requestsToday = today.reduce(0) { $0 + ($1.requests ?? 0) }
+        requestsThisMonth = month.reduce(0) { $0 + ($1.requests ?? 0) }
+        errorsThisMonth = month.reduce(0) { $0 + ($1.errors ?? 0) }
+        subrequestsThisMonth = month.reduce(0) { $0 + ($1.subrequests ?? 0) }
+        cpuMillisecondsToday = today.reduce(0) { $0 + ($1.cpuTimeUs ?? 0) } / 1_000
+        medianCPUMilliseconds = usage.month?.first?.quantiles?.cpuTimeP50.map { $0 / 1_000 }
     }
 
-    var requestRemainingEstimate: Int {
-        max(requestQuotaEstimate - requestsToday, 0)
+    var remainingFreeRequests: Int {
+        max(Self.freeDailyRequests - requestsToday, 0)
     }
 
-    var requestUsageRatio: Double {
-        guard requestQuotaEstimate > 0 else { return 0 }
-        return min(Double(requestsToday) / Double(requestQuotaEstimate), 1)
+    var freeRequestUsageRatio: Double {
+        min(Double(requestsToday) / Double(Self.freeDailyRequests), 1)
     }
 
-    var errorRatePercent: Double? {
-        guard requestsMonth > 0 else { return nil }
-        return Double(errorsMonth) / Double(requestsMonth) * 100
-    }
-
-    var cpuTimeTodayMilliseconds: Double? {
-        cpuTimeTodayUs.map { $0 / 1_000 }
-    }
-
-    var cpuTimeMonthMilliseconds: Double? {
-        cpuTimeMonthUs.map { $0 / 1_000 }
+    var errorRate: Double? {
+        requestsThisMonth > 0 ? Double(errorsThisMonth) / Double(requestsThisMonth) : nil
     }
 }
