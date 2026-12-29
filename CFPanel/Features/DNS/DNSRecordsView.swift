@@ -1,198 +1,239 @@
 import SwiftUI
 
 struct DNSRecordsView: View {
-    @Environment(DNSRecordsViewModel.self) private var dnsRecordsViewModel
-    @AppStorage(DangerousOperationsSettings.advancedModeStorageKey) private var isAdvancedDangerousModeEnabled = false
+    @Environment(Workspace.self) private var workspace
+    @Environment(DNSViewModel.self) private var dns
+    @AppStorage(DangerousOperationsSettings.advancedModeStorageKey) private var isDangerousModeEnabled = false
     @State private var detailRecord: DNSRecord?
-    @State private var rawRecord: DNSRecord?
+    @State private var rawJSON: RawJSONPayload?
     @State private var recordPendingDeletion: DNSRecord?
 
     var body: some View {
-        @Bindable var dnsRecordsViewModel = dnsRecordsViewModel
-        let filteredRecords = dnsRecordsViewModel.filteredRecords
-        let riskSummary = dnsRecordsViewModel.riskSummary
-        let totalRecordCount = dnsRecordsViewModel.records.count
+        @Bindable var dns = dns
 
         List {
             Section {
-                ZoneContextCard(
-                    zone: dnsRecordsViewModel.selectedZone,
-                    tokenVerification: dnsRecordsViewModel.tokenVerification,
-                    lastRefreshAt: dnsRecordsViewModel.lastRefreshAt,
-                    recordCount: totalRecordCount
-                )
-                .listRowInsets(EdgeInsets())
-                .listRowBackground(Color.clear)
-            }
-
-            Section("Filters") {
-                Picker("Type", selection: $dnsRecordsViewModel.typeFilter) {
-                    ForEach(DNSRecordTypeFilter.allCases) { filter in
-                        Text(filter.title).tag(filter)
-                    }
-                }
-
-                Picker("Exposure", selection: $dnsRecordsViewModel.proxyFilter) {
-                    ForEach(DNSProxyFilter.allCases) { filter in
-                        Text(filter.title).tag(filter)
-                    }
-                }
-
-                Picker("Scope", selection: $dnsRecordsViewModel.riskFilter) {
-                    ForEach(DNSRiskFilter.allCases) { filter in
-                        Text(filter.title).tag(filter)
-                    }
-                }
-            }
-
-            Section("Attention") {
-                DNSRiskSummaryCard(summary: riskSummary)
+                ZoneContextCard(recordCount: dns.isUnavailable ? nil : dns.records.count)
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
             }
 
-            Section {
-                if dnsRecordsViewModel.isRefreshing && filteredRecords.isEmpty {
-                    HStack {
-                        Spacer()
-                        ProgressView("Loading DNS")
-                        Spacer()
-                    }
-                } else if filteredRecords.isEmpty {
+            MessageSection(message: dns.loadFailure)
+
+            filtersSection
+
+            if dns.isUnavailable == false {
+                Section("Attention") {
+                    DNSRiskSummaryCard(summary: dns.riskSummary)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                }
+            }
+
+            recordsSection
+        }
+        .navigationTitle("DNS")
+        .searchable(text: $dns.filter.searchText, prompt: "Search records")
+        .task(id: workspace.selectedZoneID) { await dns.loadRecords() }
+        .refreshable { await dns.loadRecords(force: true) }
+        .toolbar { toolbarContent }
+        .sheet(item: $dns.editor) { draft in
+            DNSRecordEditorView(draft: draft)
+        }
+        .sheet(item: $detailRecord) { record in
+            DNSRecordDetailView(
+                record: record,
+                showRawJSON: { showRawJSON(of: record) },
+                edit: { dns.editor = DNSRecordDraft(record: record) }
+            )
+        }
+        .sheet(item: $rawJSON) { payload in
+            RawJSONView(payload: payload)
+        }
+        .countdownConfirmationDialog(
+            "Delete this DNS record?",
+            presenting: $recordPendingDeletion,
+            message: { record in
+                DangerousOperationMessage.destructive(
+                    resource: "DNS record",
+                    name: "\(record.type) \(record.name)",
+                    scope: workspace.selectedZone?.name,
+                    impact: "Cloudflare will stop serving this record. Traffic, mail, or verification flows using \(record.summary) can break immediately."
+                )
+            },
+            actionTitle: "Delete Record"
+        ) { record in
+            Task { await dns.delete(record) }
+        }
+    }
+
+    private var filtersSection: some View {
+        @Bindable var dns = dns
+
+        return Section("Filters") {
+            Picker("Type", selection: $dns.filter.type) {
+                ForEach(DNSRecordTypeFilter.allCases) { Text($0.title).tag($0) }
+            }
+            Picker("Exposure", selection: $dns.filter.exposure) {
+                ForEach(DNSProxyFilter.allCases) { Text($0.title).tag($0) }
+            }
+            Picker("Scope", selection: $dns.filter.scope) {
+                ForEach(DNSRiskFilter.allCases) { Text($0.title).tag($0) }
+            }
+        }
+    }
+
+    private var recordsSection: some View {
+        Section {
+            if dns.filteredRecords.isEmpty {
+                if dns.isRefreshing {
+                    ProgressView("Loading DNS")
+                        .frame(maxWidth: .infinity)
+                } else if dns.isUnavailable == false {
                     ContentUnavailableView(
                         "No DNS Records",
                         systemImage: "network",
                         description: Text("The selected zone has no records matching your filter.")
                     )
                 }
+            }
 
-                ForEach(filteredRecords) { record in
-                    Button {
-                        detailRecord = record
-                    } label: {
-                        DNSRecordRow(record: record)
-                    }
-                    .buttonStyle(.plain)
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        if isAdvancedDangerousModeEnabled, record.supportedType != nil {
-                            Button("Delete", role: .destructive) {
-                                recordPendingDeletion = record
-                            }
+            ForEach(dns.filteredRecords) { record in
+                Button {
+                    detailRecord = record
+                } label: {
+                    DNSRecordRow(record: record)
+                }
+                .buttonStyle(.plain)
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    if isDangerousModeEnabled, record.supportedType != nil {
+                        Button("Delete", role: .destructive) {
+                            recordPendingDeletion = record
                         }
                     }
                 }
             }
         }
-        .navigationTitle("DNS")
-        .task(id: dnsRecordsViewModel.selectedZoneID) {
-            guard let zoneID = dnsRecordsViewModel.selectedZoneID else { return }
-            guard dnsRecordsViewModel.isLoaded(for: zoneID) == false else { return }
-            do {
-                try await dnsRecordsViewModel.refresh()
-            } catch {
-                dnsRecordsViewModel.presentLoadError(error)
-            }
-        }
-        .searchable(text: $dnsRecordsViewModel.searchText, prompt: "Search records")
-        .refreshable {
-            do {
-                try await dnsRecordsViewModel.refresh()
-            } catch {
-                dnsRecordsViewModel.presentLoadError(error)
-            }
-        }
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Menu {
-                    NavigationLink {
-                        DNSScanReviewView()
-                    } label: {
-                        Label("DNS Discovery", systemImage: "magnifyingglass.circle")
-                    }
+    }
 
-                    NavigationLink {
-                        DNSZoneFileView()
-                    } label: {
-                        Label("Zone File", systemImage: "doc.text")
-                    }
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Menu {
+                NavigationLink {
+                    DNSScanReviewView()
                 } label: {
-                    Image(systemName: "ellipsis.circle")
+                    Label("DNS Discovery", systemImage: "magnifyingglass.circle")
                 }
-                .accessibilityLabel("More DNS actions")
-                .disabled(dnsRecordsViewModel.selectedZoneID == nil)
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    dnsRecordsViewModel.editor = DNSRecordDraft()
+                NavigationLink {
+                    DNSZoneFileView()
                 } label: {
-                    Image(systemName: "plus")
+                    Label("Zone File", systemImage: "doc.text")
                 }
-                .accessibilityLabel("Add DNS record")
-                .disabled(dnsRecordsViewModel.selectedZoneID == nil)
+            } label: {
+                Image(systemName: "ellipsis.circle")
             }
+            .accessibilityLabel("More DNS actions")
+            .disabled(workspace.selectedZoneID == nil)
         }
-        .sheet(item: $dnsRecordsViewModel.editor) { draft in
-            DNSRecordEditorView(draft: draft)
-        }
-        .sheet(item: $detailRecord) { record in
-            DNSRecordDetailView(
-                record: record,
-                showRawJSON: {
-                    rawRecord = record
-                },
-                editRecord: {
-                    if record.supportedType != nil {
-                        dnsRecordsViewModel.editor = DNSRecordDraft(record: record)
-                    } else {
-                        rawRecord = record
-                    }
-                }
-            )
-        }
-        .sheet(item: $rawRecord) { record in
-            DNSRecordPayloadView(record: record)
-        }
-        .countdownConfirmationDialog(
-            "Delete this DNS record?",
-            isPresented: Binding(
-                get: { recordPendingDeletion != nil },
-                set: { newValue in
-                    if newValue == false {
-                        recordPendingDeletion = nil
-                    }
-                }
-            ),
-            message: dnsDeletionMessage,
-            actionTitle: "Delete Record",
-            onCancel: {
-                recordPendingDeletion = nil
+        ToolbarItem(placement: .topBarTrailing) {
+            Button {
+                dns.editor = DNSRecordDraft()
+            } label: {
+                Image(systemName: "plus")
             }
-        ) {
-            guard let deletingRecord = recordPendingDeletion else { return }
-            Task {
-                do {
-                    try await DangerousActionAuthorizer.authorize(
-                        reason: "Confirm deletion of DNS record \(deletingRecord.name)."
-                    )
-                    await dnsRecordsViewModel.deleteRecord(deletingRecord)
-                    recordPendingDeletion = nil
-                } catch {
-                    dnsRecordsViewModel.presentError(error)
-                }
-            }
+            .accessibilityLabel("Add DNS record")
+            .disabled(workspace.selectedZoneID == nil)
         }
     }
 
-    private var dnsDeletionMessage: String {
-        guard let record = recordPendingDeletion else {
-            return ""
-        }
+    private func showRawJSON(of record: DNSRecord) {
+        rawJSON = RawJSONPayload(title: record.name, json: record.rawValue)
+    }
+}
 
-        return DangerousOperationMessage.destructive(
-            resource: "DNS record",
-            name: "\(record.type) \(record.name)",
-            scope: dnsRecordsViewModel.selectedZone?.name,
-            impact: "Cloudflare will stop serving this record. Traffic, mail, or verification flows using \(record.content ?? "this value") can break immediately."
-        )
+private struct DNSRecordRow: View {
+    let record: DNSRecord
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 14) {
+            DNSRecordTypeLabel(type: record.type)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 8) {
+                    Text(record.name)
+                    if record.isDNSOnlyWebRecord {
+                        badge("DNS Only", tint: .orange)
+                    }
+                    if record.isWildcard {
+                        badge("Wildcard", tint: .blue)
+                    }
+                }
+
+                Text(record.summary)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                if let comment = record.comment?.nonEmpty {
+                    Text(comment)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if record.supportedType == nil {
+                    Text("Raw JSON fallback")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 6)
+        .contentShape(.rect)
+    }
+
+    private func badge(_ title: String, tint: Color) -> some View {
+        Text(title)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(tint.opacity(0.12), in: .capsule)
+    }
+}
+
+struct DNSRecordTypeLabel: View {
+    let type: String
+
+    var body: some View {
+        Text(type)
+            .font(.caption.bold())
+            .foregroundStyle(.blue)
+            .lineLimit(1)
+            .minimumScaleFactor(0.6)
+            .frame(width: 56, alignment: .leading)
+    }
+}
+
+private struct DNSRiskSummaryCard: View {
+    let summary: DNSRiskSummary
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if summary.totalAttentionItems == 0 {
+                Label("No DNS records need attention right now.", systemImage: "checkmark.circle")
+                    .foregroundStyle(.green)
+            } else {
+                Text("Review these records before making broader zone changes.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 12) {
+                    StatPill(title: "DNS-only Web", value: summary.dnsOnlyWebRecords.formatted(), tint: .orange)
+                    StatPill(title: "Wildcard", value: summary.wildcardRecords.formatted(), tint: .blue)
+                    StatPill(title: "Unsupported", value: summary.unsupportedRecords.formatted(), tint: .red)
+                }
+            }
+        }
+        .surfaceCard()
     }
 }

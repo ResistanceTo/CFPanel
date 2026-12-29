@@ -1,200 +1,102 @@
 import Foundation
 
-nonisolated struct QueueSummary: Identifiable, Hashable, Decodable, Sendable {
-    let queueID: String
-    let queueName: String
+nonisolated struct CloudflareQueue: Identifiable, Hashable, Decodable, Sendable {
+    let id: String
+    let name: String
     let createdOn: Date?
     let modifiedOn: Date?
-    let producers: [QueueProducer]
-    let consumers: [QueueConsumer]
-    let deliveryDelay: Int?
-    let messageRetentionPeriodSecs: Int?
-
-    var id: String { queueID }
-
-    var producerCount: Int { producers.count }
-
-    var consumerCount: Int { consumers.count }
-
-    var delayTitle: String {
-        guard let deliveryDelay else { return "None" }
-        return deliveryDelay == 0 ? "None" : "\(deliveryDelay)s"
-    }
-
-    var retentionTitle: String {
-        guard let messageRetentionPeriodSecs else { return "Default" }
-        if messageRetentionPeriodSecs % 3600 == 0 {
-            return "\(messageRetentionPeriodSecs / 3600)h"
-        }
-        if messageRetentionPeriodSecs % 60 == 0 {
-            return "\(messageRetentionPeriodSecs / 60)m"
-        }
-        return "\(messageRetentionPeriodSecs)s"
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: AnyCodingKey.self)
-        queueID =
-            try container.decodeIfPresent(String.self, forKey: .init("queue_id"))
-            ?? container.decodeIfPresent(String.self, forKey: .init("id"))
-            ?? UUID().uuidString
-        queueName =
-            try container.decodeIfPresent(String.self, forKey: .init("queue_name"))
-            ?? container.decodeIfPresent(String.self, forKey: .init("name"))
-            ?? "Unnamed Queue"
-        createdOn =
-            try container.decodeIfPresent(Date.self, forKey: .init("created_on"))
-            ?? container.decodeIfPresent(Date.self, forKey: .init("created_at"))
-        modifiedOn =
-            try container.decodeIfPresent(Date.self, forKey: .init("modified_on"))
-            ?? container.decodeIfPresent(Date.self, forKey: .init("updated_on"))
-        producers = try container.decodeIfPresent([QueueProducer].self, forKey: .init("producers")) ?? []
-        consumers = try container.decodeIfPresent([QueueConsumer].self, forKey: .init("consumers")) ?? []
-        deliveryDelay =
-            try container.decodeIfPresent(Int.self, forKey: .init("delivery_delay"))
-            ?? container.decodeIfPresent(Int.self, forKey: .init("delivery_delay_secs"))
-        messageRetentionPeriodSecs =
-            try container.decodeIfPresent(Int.self, forKey: .init("message_retention_period_secs"))
-            ?? container.decodeIfPresent(Int.self, forKey: .init("message_retention_secs"))
-    }
-}
-
-nonisolated struct QueueDetail: Identifiable, Decodable, Sendable {
-    let queueID: String
-    let queueName: String
-    let createdOn: Date?
-    let modifiedOn: Date?
-    let producers: [QueueProducer]
-    let consumers: [QueueConsumer]
-    let deliveryDelay: Int?
-    let messageRetentionPeriodSecs: Int?
+    let producers: [Producer]
+    let consumers: [Consumer]
+    let deliveryDelay: Int
+    let messageRetentionPeriod: Int?
     let rawValue: JSONValue
 
-    var id: String { queueID }
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: AnyCodingKey.self)
+        id = try container.decode(String.self, forKey: "queue_id")
+        name = try container.decodeIfPresent(String.self, forKey: "queue_name") ?? "Unnamed Queue"
+        createdOn = try container.decodeIfPresent(Date.self, forKey: "created_on")
+        modifiedOn = try container.decodeIfPresent(Date.self, forKey: "modified_on")
+        producers = try container.decodeIfPresent([Producer].self, forKey: "producers") ?? []
+        consumers = try container.decodeIfPresent([Consumer].self, forKey: "consumers") ?? []
+
+        rawValue = try JSONValue(from: decoder)
+        deliveryDelay = rawValue["settings"]?["delivery_delay"]?.intValue ?? 0
+        messageRetentionPeriod = rawValue["settings"]?["message_retention_period"]?.intValue
+    }
 
     var delayTitle: String {
-        guard let deliveryDelay else { return "None" }
-        return deliveryDelay == 0 ? "None" : "\(deliveryDelay)s"
+        deliveryDelay == 0 ? "None" : "\(deliveryDelay)s"
     }
 
     var retentionTitle: String {
-        guard let messageRetentionPeriodSecs else { return "Default" }
-        if messageRetentionPeriodSecs % 3600 == 0 {
-            return "\(messageRetentionPeriodSecs / 3600)h"
+        guard let seconds = messageRetentionPeriod else { return "Default" }
+        if seconds % 3600 == 0 {
+            return "\(seconds / 3600)h"
         }
-        if messageRetentionPeriodSecs % 60 == 0 {
-            return "\(messageRetentionPeriodSecs / 60)m"
+        return seconds % 60 == 0 ? "\(seconds / 60)m" : "\(seconds)s"
+    }
+
+    /// A Worker that sends to the queue, or an R2 bucket that notifies it.
+    nonisolated struct Producer: Hashable, Decodable, Sendable {
+        let type: String?
+        let script: String?
+        let bucketName: String?
+
+        enum CodingKeys: String, CodingKey {
+            case type, script
+            case bucketName = "bucket_name"
         }
-        return "\(messageRetentionPeriodSecs)s"
-    }
 
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: AnyCodingKey.self)
-        queueID =
-            try container.decodeIfPresent(String.self, forKey: .init("queue_id"))
-            ?? container.decodeIfPresent(String.self, forKey: .init("id"))
-            ?? UUID().uuidString
-        queueName =
-            try container.decodeIfPresent(String.self, forKey: .init("queue_name"))
-            ?? container.decodeIfPresent(String.self, forKey: .init("name"))
-            ?? "Unnamed Queue"
-        createdOn =
-            try container.decodeIfPresent(Date.self, forKey: .init("created_on"))
-            ?? container.decodeIfPresent(Date.self, forKey: .init("created_at"))
-        modifiedOn =
-            try container.decodeIfPresent(Date.self, forKey: .init("modified_on"))
-            ?? container.decodeIfPresent(Date.self, forKey: .init("updated_on"))
-        producers = try container.decodeIfPresent([QueueProducer].self, forKey: .init("producers")) ?? []
-        consumers = try container.decodeIfPresent([QueueConsumer].self, forKey: .init("consumers")) ?? []
-        deliveryDelay =
-            try container.decodeIfPresent(Int.self, forKey: .init("delivery_delay"))
-            ?? container.decodeIfPresent(Int.self, forKey: .init("delivery_delay_secs"))
-        messageRetentionPeriodSecs =
-            try container.decodeIfPresent(Int.self, forKey: .init("message_retention_period_secs"))
-            ?? container.decodeIfPresent(Int.self, forKey: .init("message_retention_secs"))
-
-        var rawObject: [String: JSONValue] = [:]
-        for key in container.allKeys {
-            rawObject[key.stringValue] = try container.decode(JSONValue.self, forKey: key)
+        var title: String {
+            script?.nonEmpty ?? bucketName?.nonEmpty ?? "Producer"
         }
-        rawValue = .object(rawObject)
-    }
-}
-
-nonisolated struct QueueProducer: Identifiable, Hashable, Decodable, Sendable {
-    let service: String?
-    let environment: String?
-    let script: String?
-
-    var id: String {
-        [service, script, environment].compactMap { $0 }.joined(separator: ":")
     }
 
-    var title: String {
-        if let service, service.isEmpty == false {
-            return service
+    nonisolated struct Consumer: Hashable, Decodable, Sendable {
+        nonisolated struct Settings: Hashable, Decodable, Sendable {
+            let batchSize: Int?
+            let maxRetries: Int?
+            let maxWaitTimeMilliseconds: Int?
+
+            enum CodingKeys: String, CodingKey {
+                case batchSize = "batch_size"
+                case maxRetries = "max_retries"
+                case maxWaitTimeMilliseconds = "max_wait_time_ms"
+            }
         }
-        if let script, script.isEmpty == false {
-            return script
+
+        let type: String?
+        let scriptName: String?
+        let deadLetterQueue: String?
+        let settings: Settings?
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: AnyCodingKey.self)
+            type = try container.decodeIfPresent(String.self, forKey: "type")
+            // The API reference says `script_name`, and older responses used `script`.
+            scriptName = try container.decodeIfPresent(String.self, forKey: "script_name")
+                ?? container.decodeIfPresent(String.self, forKey: "script")
+            deadLetterQueue = try container.decodeIfPresent(String.self, forKey: "dead_letter_queue")
+            settings = try container.decodeIfPresent(Settings.self, forKey: "settings")
         }
-        return "Producer"
-    }
 
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: AnyCodingKey.self)
-        service =
-            try container.decodeIfPresent(String.self, forKey: .init("service"))
-            ?? container.decodeIfPresent(String.self, forKey: .init("service_name"))
-        environment = try container.decodeIfPresent(String.self, forKey: .init("environment"))
-        script = try container.decodeIfPresent(String.self, forKey: .init("script"))
-    }
-}
-
-nonisolated struct QueueConsumer: Identifiable, Hashable, Decodable, Sendable {
-    let consumerID: String?
-    let type: String?
-    let script: String?
-    let service: String?
-    let environment: String?
-    let maxBatchSize: Int?
-    let maxBatchTimeout: Int?
-    let maxRetries: Int?
-    let deadLetterQueue: String?
-
-    var id: String {
-        consumerID ?? [type, service, script, environment].compactMap { $0 }.joined(separator: ":")
-    }
-
-    var title: String {
-        if let service, service.isEmpty == false {
-            return service
+        var title: String {
+            scriptName?.nonEmpty ?? type?.nonEmpty?.humanized ?? "Consumer"
         }
-        if let script, script.isEmpty == false {
-            return script
+
+        var typeTitle: String {
+            type?.nonEmpty?.humanized ?? "Unknown"
         }
-        return type?.replacingOccurrences(of: "_", with: " ").localizedCapitalized ?? "Consumer"
-    }
 
-    var typeTitle: String {
-        type?.replacingOccurrences(of: "_", with: " ").localizedCapitalized ?? "Unknown"
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: AnyCodingKey.self)
-        consumerID =
-            try container.decodeIfPresent(String.self, forKey: .init("consumer_id"))
-            ?? container.decodeIfPresent(String.self, forKey: .init("id"))
-        type = try container.decodeIfPresent(String.self, forKey: .init("type"))
-        script = try container.decodeIfPresent(String.self, forKey: .init("script"))
-        service =
-            try container.decodeIfPresent(String.self, forKey: .init("service"))
-            ?? container.decodeIfPresent(String.self, forKey: .init("service_name"))
-        environment = try container.decodeIfPresent(String.self, forKey: .init("environment"))
-        maxBatchSize = try container.decodeIfPresent(Int.self, forKey: .init("max_batch_size"))
-        maxBatchTimeout = try container.decodeIfPresent(Int.self, forKey: .init("max_batch_timeout"))
-        maxRetries = try container.decodeIfPresent(Int.self, forKey: .init("max_retries"))
-        deadLetterQueue =
-            try container.decodeIfPresent(String.self, forKey: .init("dead_letter_queue"))
-            ?? container.decodeIfPresent(String.self, forKey: .init("dead_letter_queue_id"))
+        var details: String {
+            [
+                settings?.maxWaitTimeMilliseconds.map { "\($0 / 1000)s timeout" },
+                settings?.maxRetries.map { "\($0) retries" },
+                deadLetterQueue?.nonEmpty.map { "DLQ \($0)" }
+            ]
+            .compactMap(\.self)
+            .joined(separator: "  ·  ")
+        }
     }
 }

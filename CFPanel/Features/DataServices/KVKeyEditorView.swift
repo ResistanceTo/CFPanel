@@ -1,161 +1,107 @@
 import SwiftUI
 
 struct KVKeyEditorView: View {
-    @Environment(KVViewModel.self) private var kvViewModel
+    @Environment(DataServicesViewModel.self) private var services
     @Environment(\.dismiss) private var dismiss
 
-    let namespaceID: String
-    let namespaceTitle: String
-    let draft: KVKeyDraft
+    let namespace: KVNamespace
     let onSaved: () -> Void
 
-    @State private var keyName: String
-    @State private var value: String
-    @State private var metadataText: String
-    @State private var expirationMode: KVExpirationMode
-    @State private var expirationDate: Date
-    @State private var expirationTTLText: String
-    @State private var isSaving = false
-    @State private var errorMessage: String?
+    @State private var draft: KVKeyDraft
+    @State private var action = ScreenAction()
 
-    init(
-        namespaceID: String,
-        namespaceTitle: String,
-        draft: KVKeyDraft,
-        onSaved: @escaping () -> Void
-    ) {
-        self.namespaceID = namespaceID
-        self.namespaceTitle = namespaceTitle
-        self.draft = draft
+    init(namespace: KVNamespace, draft: KVKeyDraft, onSaved: @escaping () -> Void) {
+        self.namespace = namespace
         self.onSaved = onSaved
-        _keyName = State(initialValue: draft.keyName)
-        _value = State(initialValue: draft.value)
-        _metadataText = State(initialValue: draft.metadataText)
-        _expirationMode = State(initialValue: draft.expirationMode)
-        _expirationDate = State(initialValue: draft.expirationDate)
-        _expirationTTLText = State(initialValue: draft.expirationTTLText)
+        _draft = State(initialValue: draft)
+    }
+
+    private var isNew: Bool {
+        draft.existingKey == nil
     }
 
     var body: some View {
-        Form {
-            Section("Namespace") {
-                LabeledContent("Namespace", value: namespaceTitle)
-            }
-
-            Section("Key") {
-                if draft.isEditingExistingKey {
-                    LabeledContent("Key", value: keyName)
-                } else {
-                    TextField("session:token", text: $keyName)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.system(.body, design: .monospaced))
+        NavigationStack {
+            Form {
+                Section("Namespace") {
+                    LabeledContent("Namespace", value: namespace.title)
                 }
-            }
 
-            Section("Value") {
-                TextEditor(text: $value)
-                    .font(.system(.body, design: .monospaced))
-                    .frame(minHeight: 220)
-            }
-
-            Section("Metadata") {
-                TextEditor(text: $metadataText)
-                    .font(.system(.body, design: .monospaced))
-                    .frame(minHeight: 120)
-            }
-
-            Section("Expiration") {
-                Picker("Mode", selection: $expirationMode) {
-                    ForEach(KVExpirationMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
+                Section("Key") {
+                    if let existingKey = draft.existingKey {
+                        LabeledContent("Key", value: existingKey)
+                    } else {
+                        TextField("session:token", text: $draft.key)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.body, design: .monospaced))
                     }
                 }
-                .pickerStyle(.segmented)
 
-                if expirationMode == .absolute {
-                    DatePicker(
-                        "Expires At",
-                        selection: $expirationDate,
-                        displayedComponents: [.date, .hourAndMinute]
-                    )
-                } else if expirationMode == .ttl {
-                    TextField("3600", text: $expirationTTLText)
-                        .keyboardType(.numberPad)
-                        .font(.system(.body, design: .monospaced))
+                Section("Value") {
+                    codeEditor(text: $draft.value, minHeight: 220)
                 }
-            }
 
-            if let errorMessage {
-                Section("Status") {
-                    Text(errorMessage)
-                        .foregroundStyle(.secondary)
+                Section("Metadata") {
+                    codeEditor(text: $draft.metadataText, minHeight: 120)
+                }
+
+                expirationSection
+                MessageSection(message: action.message)
+            }
+            .navigationTitle(isNew ? "New Key" : "Edit Key")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isNew ? "Create" : "Save") {
+                        Task { await save() }
+                    }
+                    .disabled(action.isRunning || (isNew && draft.key.trimmed.isEmpty))
                 }
             }
         }
-        .navigationTitle(draft.isEditingExistingKey ? "Edit Key" : "New Key")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button("Close") {
-                    dismiss()
+        .interactiveDismissDisabled(action.isRunning)
+    }
+
+    private var expirationSection: some View {
+        Section("Expiration") {
+            Picker("Mode", selection: $draft.expirationMode) {
+                ForEach(KVKeyDraft.ExpirationMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
                 }
             }
+            .pickerStyle(.segmented)
 
-            ToolbarItem(placement: .confirmationAction) {
-                Button(draft.isEditingExistingKey ? "Save" : "Create") {
-                    Task {
-                        await save()
-                    }
-                }
-                .disabled(isSaving || keyName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            switch draft.expirationMode {
+            case .none:
+                EmptyView()
+            case .absolute:
+                DatePicker("Expires At", selection: $draft.expirationDate, in: Date()...)
+            case .ttl:
+                TextField("3600", text: $draft.ttlText)
+                    .keyboardType(.numberPad)
+                    .font(.system(.body, design: .monospaced))
             }
         }
+    }
+
+    private func codeEditor(text: Binding<String>, minHeight: CGFloat) -> some View {
+        TextEditor(text: text)
+            .font(.system(.body, design: .monospaced))
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .frame(minHeight: minHeight)
     }
 
     private func save() async {
-        let normalizedKey = keyName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard normalizedKey.isEmpty == false else { return }
-
-        isSaving = true
-        defer { isSaving = false }
-
-        do {
-            let metadata = try parseMetadata(metadataText)
-            let expirationTTL = expirationMode == .ttl ? Int(expirationTTLText.trimmingCharacters(in: .whitespacesAndNewlines)) : nil
-            try KVOperationLimits.validateSingleWrite(
-                key: normalizedKey,
-                value: value,
-                metadata: metadata,
-                expirationTTL: expirationTTL
-            )
-            try await kvViewModel.writeKVValue(
-                namespaceID: namespaceID,
-                keyName: normalizedKey,
-                value: value,
-                metadata: metadata,
-                expiration: expirationMode == .absolute ? expirationDate : nil,
-                expirationTTL: expirationTTL
-            )
+        await action.run {
+            try await services.save(draft.validated(), in: namespace)
             onSaved()
             dismiss()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    private func parseMetadata(_ rawValue: String) throws -> JSONValue? {
-        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.isEmpty == false else { return nil }
-
-        guard let data = trimmed.data(using: .utf8) else {
-            throw CloudflareAPIError.api("Metadata must be valid UTF-8 JSON.")
-        }
-
-        do {
-            return try JSONDecoder().decode(JSONValue.self, from: data)
-        } catch {
-            throw CloudflareAPIError.api("Metadata must be valid JSON.")
+            return nil
         }
     }
 }

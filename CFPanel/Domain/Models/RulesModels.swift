@@ -1,7 +1,6 @@
 import Foundation
-import SwiftUI
 
-nonisolated enum CloudflareRulesetPhase: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+nonisolated enum CloudflareRulesetPhase: String, CaseIterable, Identifiable, Hashable, Sendable {
     case dynamicRedirect = "http_request_dynamic_redirect"
     case configSettings = "http_config_settings"
     case origin = "http_request_origin"
@@ -9,6 +8,11 @@ nonisolated enum CloudflareRulesetPhase: String, CaseIterable, Identifiable, Cod
     case rateLimit = "http_ratelimit"
     case cacheSettings = "http_request_cache_settings"
     case firewallManaged = "http_request_firewall_managed"
+
+    /// Phases that block, challenge, or throttle traffic.
+    static let protection: [CloudflareRulesetPhase] = [.firewallCustom, .firewallManaged, .rateLimit]
+    /// Phases that steer requests or change caching.
+    static let delivery: [CloudflareRulesetPhase] = [.dynamicRedirect, .configSettings, .origin, .cacheSettings]
 
     var id: String { rawValue }
 
@@ -68,327 +72,113 @@ nonisolated enum CloudflareRulesetPhase: String, CaseIterable, Identifiable, Cod
             "lock.shield"
         }
     }
-
-    var sortOrder: Int {
-        switch self {
-        case .dynamicRedirect: 0
-        case .configSettings: 1
-        case .origin: 2
-        case .firewallCustom: 3
-        case .rateLimit: 4
-        case .cacheSettings: 5
-        case .firewallManaged: 6
-        }
-    }
 }
 
-nonisolated enum CloudflareRulesetKind: String, Codable, Hashable, Sendable {
-    case root
-    case zone
-    case managed
-    case custom
-
-    var title: String {
-        switch self {
-        case .root:
-            "Root"
-        case .zone:
-            "Zone"
-        case .managed:
-            "Managed"
-        case .custom:
-            "Custom"
-        }
-    }
-}
-
-nonisolated struct CloudflareRule: Identifiable, Codable, Hashable, Sendable {
+/// A rule with every field Cloudflare returned, so an update can send back the ones the app ignores.
+nonisolated struct CloudflareRule: Identifiable, Hashable, Decodable, Sendable {
     let id: String
-    let version: String?
-    let ref: String?
-    let description: String?
     let action: String
-    let actionParameters: JSONValue?
-    let categories: [String]?
-    let expression: String?
+    let isEnabled: Bool
     let lastUpdated: Date?
-    let enabled: Bool?
-    let additionalFields: [String: JSONValue]
+    let rawValue: JSONValue
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: AnyCodingKey.self)
-
-        id = try container.decode(String.self, forKey: AnyCodingKey("id"))
-        version = try container.decodeIfPresent(String.self, forKey: AnyCodingKey("version"))
-        ref = try container.decodeIfPresent(String.self, forKey: AnyCodingKey("ref"))
-        description = try container.decodeIfPresent(String.self, forKey: AnyCodingKey("description"))
-        action = try container.decode(String.self, forKey: AnyCodingKey("action"))
-        actionParameters = try container.decodeIfPresent(JSONValue.self, forKey: AnyCodingKey("action_parameters"))
-        categories = try container.decodeIfPresent([String].self, forKey: AnyCodingKey("categories"))
-        expression = try container.decodeIfPresent(String.self, forKey: AnyCodingKey("expression"))
-        lastUpdated = try container.decodeIfPresent(Date.self, forKey: AnyCodingKey("last_updated"))
-        enabled = try container.decodeIfPresent(Bool.self, forKey: AnyCodingKey("enabled"))
-
-        var capturedFields: [String: JSONValue] = [:]
-        for key in container.allKeys where Self.knownFieldNames.contains(key.stringValue) == false {
-            capturedFields[key.stringValue] = try container.decode(JSONValue.self, forKey: key)
-        }
-        additionalFields = capturedFields
+        id = try container.decode(String.self, forKey: "id")
+        action = try container.decode(String.self, forKey: "action")
+        isEnabled = try container.decodeIfPresent(Bool.self, forKey: "enabled") ?? true
+        lastUpdated = try container.decodeIfPresent(Date.self, forKey: "last_updated")
+        rawValue = try JSONValue(from: decoder)
     }
 
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: AnyCodingKey.self)
-
-        try container.encode(id, forKey: AnyCodingKey("id"))
-        try container.encodeIfPresent(version, forKey: AnyCodingKey("version"))
-        try container.encodeIfPresent(ref, forKey: AnyCodingKey("ref"))
-        try container.encodeIfPresent(description, forKey: AnyCodingKey("description"))
-        try container.encode(action, forKey: AnyCodingKey("action"))
-        try container.encodeIfPresent(actionParameters, forKey: AnyCodingKey("action_parameters"))
-        try container.encodeIfPresent(categories, forKey: AnyCodingKey("categories"))
-        try container.encodeIfPresent(expression, forKey: AnyCodingKey("expression"))
-        try container.encodeIfPresent(lastUpdated, forKey: AnyCodingKey("last_updated"))
-        try container.encodeIfPresent(enabled, forKey: AnyCodingKey("enabled"))
-
-        for key in additionalFields.keys.sorted() {
-            guard let value = additionalFields[key] else { continue }
-            try container.encode(value, forKey: AnyCodingKey(key))
-        }
-    }
-
-    var isEnabled: Bool {
-        enabled ?? true
-    }
+    var version: String? { rawValue["version"]?.stringValue?.nonEmpty }
+    var ref: String? { rawValue["ref"]?.stringValue?.nonEmpty }
+    var description: String? { rawValue["description"]?.stringValue?.nonEmpty }
+    var expression: String? { rawValue["expression"]?.stringValue?.nonEmpty }
+    var actionParameters: JSONValue? { rawValue["action_parameters"].flatMap { $0 == .null ? nil : $0 } }
 
     var displayTitle: String {
-        if let description, description.isEmpty == false {
-            return description
-        }
-        if let ref, ref.isEmpty == false {
-            return ref
-        }
-        return actionTitle
+        description ?? ref ?? actionTitle
     }
 
     var actionTitle: String {
-        action
-            .replacingOccurrences(of: "_", with: " ")
-            .localizedCapitalized
+        action.humanized
     }
 
     var categoriesTitle: String? {
-        guard let categories, categories.isEmpty == false else { return nil }
-        return categories.joined(separator: " · ")
+        guard case .array(let categories)? = rawValue["categories"] else { return nil }
+        return categories.compactMap(\.stringValue).joined(separator: " · ").nonEmpty
     }
 
     var actionParametersSummary: String? {
         guard let actionParameters else { return nil }
-
-        switch actionParameters {
-        case .object(let object):
-            if let id = object["id"]?.stringValue {
-                return "Target ruleset \(id.middleEllipsizedToken)"
-            }
-            if object.isEmpty {
-                return "No parameters"
-            }
-            return object.keys.sorted().joined(separator: ", ")
-        case .array(let values):
-            return values.isEmpty ? "No parameters" : "\(values.count) parameter values"
-        case .string(let value):
-            return value
-        case .number(let value):
-            return value.formatted()
-        case .bool(let value):
-            return value ? "true" : "false"
-        case .null:
-            return nil
+        if let rulesetID = actionParameters["id"]?.stringValue {
+            return "Target ruleset \(rulesetID.middleEllipsizedToken)"
         }
+        return actionParameters.inlineSummary?.nonEmpty ?? "No parameters"
     }
 
-    var isExecuteAction: Bool {
-        action == "execute"
-    }
-
+    /// The managed or custom ruleset this rule runs, for `execute` rules.
     var executedRulesetID: String? {
-        guard
-            isExecuteAction,
-            let actionParameters,
-            case .object(let object) = actionParameters,
-            let id = object["id"]?.stringValue,
-            id.isEmpty == false
-        else {
-            return nil
-        }
-
-        return id
+        action == "execute" ? actionParameters?["id"]?.stringValue?.nonEmpty : nil
     }
 
-    var rawJSON: String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-
-        guard let data = try? encoder.encode(self),
-              let value = String(data: data, encoding: .utf8)
-        else {
-            return "{}"
-        }
-
-        return value
-    }
-
-    func updatingEnabledPayload(_ enabled: Bool) -> JSONValue {
-        var payload = mutableFieldPayload
+    /// The body that turns the rule on or off and keeps everything else as it is.
+    func updatePayload(enabled: Bool) -> JSONValue {
+        let readOnlyKeys: Set<String> = ["id", "version", "last_updated", "categories"]
+        var payload = (rawValue.objectValue ?? [:]).filter { readOnlyKeys.contains($0.key) == false }
         payload["enabled"] = .bool(enabled)
         return .object(payload)
     }
-
-    private var mutableFieldPayload: [String: JSONValue] {
-        var payload = additionalFields
-        payload["action"] = .string(action)
-
-        if let ref {
-            payload["ref"] = .string(ref)
-        } else {
-            payload.removeValue(forKey: "ref")
-        }
-
-        if let description {
-            payload["description"] = .string(description)
-        } else {
-            payload.removeValue(forKey: "description")
-        }
-
-        if let actionParameters {
-            payload["action_parameters"] = actionParameters
-        } else {
-            payload.removeValue(forKey: "action_parameters")
-        }
-
-        if let expression {
-            payload["expression"] = .string(expression)
-        } else {
-            payload.removeValue(forKey: "expression")
-        }
-
-        payload.removeValue(forKey: "id")
-        payload.removeValue(forKey: "version")
-        payload.removeValue(forKey: "last_updated")
-        payload.removeValue(forKey: "categories")
-
-        return payload
-    }
-
-    private static let knownFieldNames: Set<String> = [
-        "id",
-        "version",
-        "ref",
-        "description",
-        "action",
-        "action_parameters",
-        "categories",
-        "expression",
-        "last_updated",
-        "enabled"
-    ]
 }
 
-nonisolated struct RulesRuleManagementContext: Identifiable, Hashable, Sendable {
-    let phase: CloudflareRulesetPhase
-    let rulesetID: String
-    let rule: CloudflareRule
-
-    var id: String {
-        "\(phase.rawValue):\(rulesetID):\(rule.id)"
-    }
-}
-
-nonisolated struct CloudflareRuleset: Identifiable, Codable, Hashable, Sendable {
+nonisolated struct CloudflareRuleset: Identifiable, Hashable, Decodable, Sendable {
     let id: String
     let name: String
     let description: String?
-    let kind: CloudflareRulesetKind?
+    let kind: String?
     let version: String?
-    let phase: CloudflareRulesetPhase?
-    let rules: [CloudflareRule]
     let lastUpdated: Date?
+    private(set) var rules: [CloudflareRule]
+    let rawValue: JSONValue
 
-    enum CodingKeys: String, CodingKey {
-        case id
-        case name
-        case description
-        case kind
-        case version
-        case phase
-        case rules
-        case lastUpdated = "last_updated"
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: AnyCodingKey.self)
+        id = try container.decode(String.self, forKey: "id")
+        name = try container.decodeIfPresent(String.self, forKey: "name") ?? ""
+        description = try container.decodeIfPresent(String.self, forKey: "description")
+        kind = try container.decodeIfPresent(String.self, forKey: "kind")
+        version = try container.decodeIfPresent(String.self, forKey: "version")
+        lastUpdated = try container.decodeIfPresent(Date.self, forKey: "last_updated")
+        // Cloudflare omits `rules` when the ruleset is empty.
+        rules = try container.decodeIfPresent([CloudflareRule].self, forKey: "rules") ?? []
+        rawValue = try JSONValue(from: decoder)
     }
 
-    var activeRuleCount: Int {
-        rules.filter(\.isEnabled).count
+    var enabledRuleCount: Int {
+        rules.count(where: \.isEnabled)
     }
 
-    var disabledRuleCount: Int {
-        rules.filter { $0.isEnabled == false }.count
-    }
-
-    var executeRuleCount: Int {
-        rules.filter { $0.action == "execute" }.count
-    }
-
-    var rawJSON: String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-
-        guard let data = try? encoder.encode(self),
-              let value = String(data: data, encoding: .utf8)
-        else {
-            return "{}"
-        }
-
-        return value
+    func removingRule(id: String) -> CloudflareRuleset {
+        var copy = self
+        copy.rules.removeAll { $0.id == id }
+        return copy
     }
 }
 
-nonisolated struct RulesPhaseState: Identifiable, Equatable, Sendable {
-    let phase: CloudflareRulesetPhase
-    var ruleset: CloudflareRuleset?
-    var errorMessage: String?
+nonisolated enum RulesPhaseState: Equatable, Sendable {
+    case notLoaded
+    /// Nil when the phase has no entry point ruleset.
+    case loaded(CloudflareRuleset?)
+    case failed(String)
 
-    var id: String { phase.id }
-
-    var isConfigured: Bool {
-        ruleset != nil
+    var ruleset: CloudflareRuleset? {
+        guard case .loaded(let ruleset) = self else { return nil }
+        return ruleset
     }
-}
 
-nonisolated struct RulesInventorySummary: Equatable, Sendable {
-    let configuredPhases: Int
-    let totalPhases: Int
-    let totalRules: Int
-    let disabledRules: Int
-    let executeRules: Int
-    let errorPhases: Int
-
-    static let empty = RulesInventorySummary(
-        configuredPhases: 0,
-        totalPhases: CloudflareRulesetPhase.allCases.count,
-        totalRules: 0,
-        disabledRules: 0,
-        executeRules: 0,
-        errorPhases: 0
-    )
-}
-
-nonisolated struct CloudflareRuleInput: Encodable, Sendable {
-    let action: String
-    let expression: String
-    let description: String?
-    let enabled: Bool?
-    let actionParameters: JSONValue?
-
-    enum CodingKeys: String, CodingKey {
-        case action, expression, description, enabled
-        case actionParameters = "action_parameters"
+    var errorMessage: String? {
+        guard case .failed(let message) = self else { return nil }
+        return message
     }
 }

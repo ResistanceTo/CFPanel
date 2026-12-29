@@ -18,7 +18,7 @@ Design direction:
 
 ## 2. Technical Baseline
 
-- Language: Swift 5.9+.
+- Language: Swift 6 language mode.
 - UI framework: SwiftUI.
 - Minimum OS: iOS 17.0+.
 - Primary platform: iPhone.
@@ -32,10 +32,10 @@ CFPanel has no backend database. Data storage follows these rules:
 
 | Data                     | Storage                       | Sync                     | Notes                                                                                      |
 | ------------------------ | ----------------------------- | ------------------------ | ------------------------------------------------------------------------------------------ |
-| Cloudflare API token     | iOS Keychain                  | Optional iCloud Keychain | Highest sensitivity. Users choose local-only or synced token storage.                      |
-| App preferences          | NSUbiquitousKeyValueStore     | iCloud KVS               | Default site, UI preferences, and non-sensitive settings through `@CloudStorage`.          |
+| Cloudflare credentials   | iOS Keychain                  | None                     | Highest sensitivity. Readable only on this device while it is unlocked.                    |
+| App preferences          | UserDefaults                  | None                     | Default site, UI preferences, and non-sensitive settings through `@AppStorage`.            |
 | Cloudflare business data | Memory only                   | None                     | DNS records, rules, analytics, resources, and logs are fetched live and are not persisted. |
-| Diagnostics              | Local memory/app storage only | None                     | Request diagnostics redact resource identifiers before display.                            |
+| Diagnostics              | System log on the device      | None                     | Request logs replace resource identifiers and query values.                                |
 
 Privacy promise:
 
@@ -48,9 +48,9 @@ Privacy promise:
 ### 4.1 Authentication
 
 - Guide users to create scoped Cloudflare API tokens.
-- Support user tokens and account tokens.
+- Support Cloudflare OAuth and account tokens.
 - Validate tokens before entering the app.
-- Store credentials in Keychain using the user's selected storage mode.
+- Store credentials in Keychain on this device.
 
 ### 4.2 Monitor
 
@@ -84,10 +84,9 @@ Account-level Cloudflare platform resources are core app capabilities.
 ### 4.6 Settings
 
 - Default site preference.
-- Token type, token storage, token status, and account ID display.
+- Token status, granted OAuth scopes, and account ID display.
 - Permission guidance.
 - Asset protection settings for dangerous operations.
-- Local diagnostics and request log.
 - About and privacy notices.
 
 ## 5. UX Principles
@@ -104,6 +103,7 @@ Account-level Cloudflare platform resources are core app capabilities.
 - Use the shared `CloudflareAPI` actor for Cloudflare requests.
 - Every authorized request must include `Authorization: Bearer <token>`.
 - JSON requests should include `Content-Type: application/json`.
+- Retry reads only. Never send a change twice.
 - Handle unauthorized sessions and API rate limits gracefully.
 - Redact account IDs, zone IDs, resource names, keys, and query values in local diagnostics.
 

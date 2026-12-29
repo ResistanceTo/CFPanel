@@ -1,6 +1,6 @@
 import Foundation
 
-nonisolated enum DashboardTimeRange: String, CaseIterable, Identifiable, Codable, Sendable {
+nonisolated enum DashboardTimeRange: String, CaseIterable, Identifiable, Sendable {
     case last24Hours
     case last7Days
     case last30Days
@@ -15,20 +15,21 @@ nonisolated enum DashboardTimeRange: String, CaseIterable, Identifiable, Codable
         }
     }
 
-    var metricTitle: String {
-        switch self {
-        case .last24Hours: "24h"
-        case .last7Days: "7d"
-        case .last30Days: "30d"
-        }
-    }
-
     var usesHourlyBuckets: Bool {
         self == .last24Hours
     }
+
+    func start(before end: Date) -> Date {
+        let days = switch self {
+        case .last24Hours: 1
+        case .last7Days: 7
+        case .last30Days: 30
+        }
+        return end.addingTimeInterval(TimeInterval(-days * 86_400))
+    }
 }
 
-nonisolated enum DashboardTrendMetric: String, CaseIterable, Identifiable, Codable, Sendable {
+nonisolated enum DashboardTrendMetric: String, CaseIterable, Identifiable, Sendable {
     case requests
     case bandwidth
 
@@ -43,23 +44,16 @@ nonisolated enum DashboardTrendMetric: String, CaseIterable, Identifiable, Codab
 }
 
 nonisolated struct DashboardSnapshot: Equatable, Sendable {
-    let range: DashboardTimeRange
     let totalRequests: Int
     let totalBandwidth: Int64
     let timeseries: [TrafficPoint]
     let insights: TrafficInsightsSnapshot?
 
+    static let empty = DashboardSnapshot(totalRequests: 0, totalBandwidth: 0, timeseries: [], insights: nil)
+
     var health: TrafficHealthSnapshot? {
         insights?.health
     }
-
-    static let placeholder = DashboardSnapshot(
-        range: .last24Hours,
-        totalRequests: 0,
-        totalBandwidth: 0,
-        timeseries: [],
-        insights: nil
-    )
 }
 
 nonisolated struct TrafficPoint: Identifiable, Equatable, Sendable {
@@ -96,8 +90,8 @@ nonisolated struct TrafficInsightsSnapshot: Equatable, Sendable {
     let pageViews: Int
     let uniques: Int
     let health: TrafficHealthSnapshot
-    let topCountries: [TrafficCountryBucket]
-    let topContentTypes: [TrafficContentTypeBucket]
+    let topCountries: [TrafficBucket]
+    let topContentTypes: [TrafficBucket]
 
     var uncachedRequests: Int {
         max(health.totalRequests - cachedRequests, 0)
@@ -127,27 +121,92 @@ nonisolated struct HTTPStatusBucket: Identifiable, Equatable, Sendable {
     var id: Int { code }
 }
 
-nonisolated struct TrafficCountryBucket: Identifiable, Equatable, Sendable {
-    let countryCode: String
+/// Requests from one country or for one content type.
+nonisolated struct TrafficBucket: Identifiable, Equatable, Sendable {
+    let id: String
+    let title: String
     let requests: Int
-    let bandwidth: Int64
-    let threats: Int
+}
 
-    var id: String { countryCode }
+// MARK: - Mapping
 
-    var title: String {
-        Locale.current.localizedString(forRegionCode: countryCode) ?? countryCode
+extension DashboardSnapshot {
+    /// Nil when the zone has no traffic in the requested range.
+    nonisolated init?(traffic zone: ZoneTrafficPayload.Zone) {
+        guard zone.series.isEmpty == false else { return nil }
+
+        let points = zone.series
+            .map {
+                TrafficPoint(
+                    timestamp: $0.dimensions.timeslot,
+                    requests: $0.sum.requests ?? 0,
+                    bandwidth: $0.sum.bytes ?? 0
+                )
+            }
+            .sorted { $0.timestamp < $1.timestamp }
+        let totals = zone.totals.first
+
+        self.init(
+            totalRequests: totals?.sum.requests ?? points.reduce(0) { $0 + $1.requests },
+            totalBandwidth: totals?.sum.bytes ?? points.reduce(0) { $0 + $1.bandwidth },
+            timeseries: points,
+            insights: totals.flatMap(TrafficInsightsSnapshot.init(totals:))
+        )
     }
 }
 
-nonisolated struct TrafficContentTypeBucket: Identifiable, Equatable, Sendable {
-    let contentType: String
-    let requests: Int
-    let bandwidth: Int64
+extension TrafficInsightsSnapshot {
+    /// Nil when Cloudflare returned no status codes, which means the plan has no detailed analytics.
+    nonisolated init?(totals: ZoneTrafficPayload.Totals) {
+        let sum = totals.sum
+        let statuses = (sum.responseStatusMap ?? [])
+            .filter { $0.edgeResponseStatus > 0 && $0.requests > 0 }
+            .map { HTTPStatusBucket(code: $0.edgeResponseStatus, requests: $0.requests) }
+            .sorted { ($1.requests, $0.code) < ($0.requests, $1.code) }
+        guard statuses.isEmpty == false else { return nil }
 
-    var id: String { contentType }
+        func requests(in codes: Range<Int>) -> Int {
+            statuses.lazy.filter { codes.contains($0.code) }.reduce(0) { $0 + $1.requests }
+        }
 
-    var title: String {
-        contentType.isEmpty ? "Unknown" : contentType
+        self.init(
+            cachedRequests: sum.cachedRequests ?? 0,
+            cachedBandwidth: sum.cachedBytes ?? 0,
+            threats: sum.threats ?? 0,
+            pageViews: sum.pageViews ?? 0,
+            uniques: totals.uniq?.uniques ?? 0,
+            health: TrafficHealthSnapshot(
+                successfulRequests: requests(in: 200 ..< 300),
+                redirectedRequests: requests(in: 300 ..< 400),
+                clientErrorRequests: requests(in: 400 ..< 500),
+                serverErrorRequests: requests(in: 500 ..< 600),
+                totalBytes: sum.bytes ?? 0,
+                statusBreakdown: Array(statuses.prefix(6))
+            ),
+            topCountries: Array(
+                (sum.countryMap ?? [])
+                    .filter { $0.requests > 0 }
+                    .sorted { ($1.requests, $0.clientCountryName) < ($0.requests, $1.clientCountryName) }
+                    .prefix(5)
+                    .map { TrafficBucket(id: $0.clientCountryName, title: Self.countryTitle($0.clientCountryName), requests: $0.requests) }
+            ),
+            topContentTypes: Array(
+                (sum.contentTypeMap ?? [])
+                    .filter { $0.requests > 0 }
+                    .sorted { ($1.requests, $0.edgeResponseContentTypeName) < ($0.requests, $1.edgeResponseContentTypeName) }
+                    .prefix(5)
+                    .map {
+                        TrafficBucket(
+                            id: $0.edgeResponseContentTypeName,
+                            title: $0.edgeResponseContentTypeName.nonEmpty ?? "Unknown",
+                            requests: $0.requests
+                        )
+                    }
+            )
+        )
+    }
+
+    nonisolated private static func countryTitle(_ code: String) -> String {
+        Locale.current.localizedString(forRegionCode: code) ?? code
     }
 }

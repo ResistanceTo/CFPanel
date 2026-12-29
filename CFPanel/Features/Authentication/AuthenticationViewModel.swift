@@ -1,551 +1,279 @@
 import Foundation
 import Observation
 
-@MainActor
+/// Signs in and out, and restores the saved session at launch.
 @Observable
 final class AuthenticationViewModel {
-    @ObservationIgnored
-    private let api: CloudflareAPI
-    @ObservationIgnored
-    private let sessionStore: AuthSessionStore
-    @ObservationIgnored
-    private let zoneStore: ZoneWorkspaceStore
-    @ObservationIgnored
-    private let dnsStore: DNSStore
-    @ObservationIgnored
-    private let emailRoutingStore: EmailRoutingStore
-    @ObservationIgnored
-    private let emailSendingStore: EmailSendingStore
-    @ObservationIgnored
-    private let rulesStore: RulesStore
-    @ObservationIgnored
-    private let accountStore: AccountServicesStore
-    @ObservationIgnored
-    private let loadStateStore: ResourceLoadStateStore
-    @ObservationIgnored
-    private let shellActions: AppShellActions
-    @ObservationIgnored
-    private let credentialPersistence: CredentialPersistenceService
-    @ObservationIgnored
-    private let workspaceLoader: AuthenticatedWorkspaceLoader
-    @ObservationIgnored
-    private let oauthCoordinator = OAuthCoordinator()
-    @ObservationIgnored
-    private let oauthSessionStore = OAuthSessionStore()
+    var accountIDInput = ""
+    var tokenInput = ""
+    var oauthPermissions = OAuthPermissionSelection()
+
+    /// True from launch until the saved session is restored or found to be missing.
+    private(set) var isRestoring = true
+    private(set) var isAuthenticating = false
+    private(set) var isAuthorizingWithOAuth = false
+
+    @ObservationIgnored private let workspace: Workspace
+    @ObservationIgnored private let shell: AppShellActions
+    @ObservationIgnored private let credentialStore: CredentialStore
+    @ObservationIgnored private let tokenManager: OAuthTokenManager
+    @ObservationIgnored private let oauthClient: OAuthClient
+    @ObservationIgnored private let authorizer = OAuthAuthorizer()
+    @ObservationIgnored private var hasStartedRestoring = false
+    @ObservationIgnored private var sessionCheck: Task<Bool, Never>?
 
     init(
-        api: CloudflareAPI,
-        sessionStore: AuthSessionStore,
-        zoneStore: ZoneWorkspaceStore,
-        dnsStore: DNSStore,
-        emailRoutingStore: EmailRoutingStore,
-        emailSendingStore: EmailSendingStore,
-        rulesStore: RulesStore,
-        accountStore: AccountServicesStore,
-        loadStateStore: ResourceLoadStateStore,
-        shellActions: AppShellActions
+        workspace: Workspace,
+        shell: AppShellActions,
+        credentialStore: CredentialStore,
+        tokenManager: OAuthTokenManager,
+        oauthClient: OAuthClient
     ) {
-        self.api = api
-        self.sessionStore = sessionStore
-        self.zoneStore = zoneStore
-        self.dnsStore = dnsStore
-        self.emailRoutingStore = emailRoutingStore
-        self.emailSendingStore = emailSendingStore
-        self.rulesStore = rulesStore
-        self.accountStore = accountStore
-        self.loadStateStore = loadStateStore
-        self.shellActions = shellActions
-        credentialPersistence = CredentialPersistenceService(
-            api: api,
-            sessionStore: sessionStore,
-            shellActions: shellActions
-        )
-        workspaceLoader = AuthenticatedWorkspaceLoader(
-            api: api,
-            sessionStore: sessionStore,
-            zoneStore: zoneStore,
-            shellActions: shellActions
-        )
+        self.workspace = workspace
+        self.shell = shell
+        self.credentialStore = credentialStore
+        self.tokenManager = tokenManager
+        self.oauthClient = oauthClient
 
-        NotificationCenter.default.addObserver(
-            forName: .cfpanelOAuthCallbackReceived,
-            object: nil,
-            queue: .main
-        ) { [weak self] notification in
-            guard let url = notification.object as? URL else { return }
-            OAuthDiagnostics.notice(
-                "AuthenticationViewModel received OAuth callback notification \(OAuthDiagnostics.describeURL(url))."
-            )
-            Task { @MainActor [weak self] in
-                await self?.handleOAuthCallback(url)
-            }
-        }
-
-        NotificationCenter.default.addObserver(
-            forName: .cfpanelOAuthCallbackFailed,
-            object: nil,
-            queue: .main
-        ) { [weak self] notification in
-            let receivedError = notification.object as? Error
-            Task { @MainActor [weak self] in
-                if let receivedError {
-                    OAuthDiagnostics.error(
-                        "AuthenticationViewModel received OAuth failure notification: \(receivedError.localizedDescription)"
-                    )
-                } else {
-                    OAuthDiagnostics.error("AuthenticationViewModel received OAuth failure notification without an error payload.")
-                }
-                self?.oauthSessionStore.resetPendingAuthorization()
-                if let error = receivedError {
-                    self?.shellActions.presentError(error)
-                }
-            }
+        workspace.onUnauthorized = { [weak self] in
+            await self?.endSessionIfRejected() ?? false
         }
     }
 
-    deinit {
-        NotificationCenter.default.removeObserver(self)
-    }
-
-    var authenticationMethod: AuthenticationMethod {
-        get { sessionStore.authenticationMethod }
-        set { sessionStore.authenticationMethod = newValue }
-    }
-
-    var authTokenMode: AuthTokenMode {
-        get { sessionStore.tokenMode }
-        set { sessionStore.tokenMode = newValue }
-    }
-
-    var accountIDInput: String {
-        get { sessionStore.accountIDInput }
-        set { sessionStore.accountIDInput = newValue }
+    var session: AccountSession? {
+        workspace.session
     }
 
     var isSignedIn: Bool {
-        sessionStore.isSignedIn
+        session != nil
     }
 
-    var isBootstrapping: Bool {
-        sessionStore.isBootstrapping
-    }
+    // MARK: - Restore
 
-    var isAuthenticating: Bool {
-        sessionStore.isAuthenticating
-    }
-
-    var isAuthorizingWithOAuth: Bool {
-        oauthSessionStore.isAuthorizing
-    }
-
-    var tokenInput: String {
-        get { sessionStore.tokenInput }
-        set { sessionStore.tokenInput = newValue }
-    }
-
-    var credentialStorageMode: CredentialStorageMode {
-        get { sessionStore.credentialStorageMode }
-        set { sessionStore.credentialStorageMode = newValue }
-    }
-
-    var tokenVerification: TokenVerification? {
-        sessionStore.tokenVerification
-    }
-
-    var oauthPermissions: [OAuthFeaturePermission] {
-        oauthSessionStore.permissions
-    }
-
-    var oauthSelectedScopes: [String] {
-        oauthSessionStore.selectedScopes
-    }
-
-    var selectedOAuthPreset: OAuthPermissionPreset? {
-        oauthSessionStore.selectedPreset
-    }
-
-    var oauthAccountName: String {
-        sessionStore.oauthAccountName
-    }
-
-    var oauthGrantedScopes: [String] {
-        sessionStore.oauthGrantedScopes
-    }
-
-    var isOAuthConfigured: Bool {
-        OAuthConfig.isConfigured
-    }
-
-    func bootstrap(
-        preferredZoneID: String,
-        fallbackTokenMode: AuthTokenMode,
-        fallbackAccountID: String
-    ) async {
-        guard sessionStore.isBootstrapping == false else { return }
-
-        shellActions.logNotice("Bootstrapping saved Cloudflare session.")
-        sessionStore.isBootstrapping = true
-        defer { sessionStore.isBootstrapping = false }
+    func restoreSession(preferredZoneID: String) async {
+        // Every window asks for this at launch.
+        guard hasStartedRestoring == false else { return }
+        hasStartedRestoring = true
+        defer { isRestoring = false }
 
         do {
-            let selectedStorageMode = sessionStore.credentialStorageMode
-            let lookup = try credentialPersistence.loadSavedCredentials(
-                storageMode: selectedStorageMode,
-                fallbackTokenMode: fallbackTokenMode,
-                fallbackAccountID: fallbackAccountID.trimmingCharacters(in: .whitespacesAndNewlines)
-            )
+            guard let credentials = try credentialStore.load() else { return }
+            accountIDInput = credentials.method == .accountToken ? credentials.accountID : ""
 
-            guard let credentials = lookup.credentials else {
-                shellActions.logDebug("No saved Cloudflare credentials found during bootstrap.")
-                return
-            }
-
-            let normalizedToken: String
-            if credentials.authenticationMethod == .oauth {
-                guard let oauthPayload = try await OAuthTokenManager.shared.currentValidPayload() else {
-                    try credentialPersistence.deleteAllCredentials()
+            switch credentials.method {
+            case .accountToken:
+                try await startSession(credentials, token: credentials.token, preferredZoneID: preferredZoneID)
+            case .oauth:
+                guard let tokens = try await tokenManager.validTokens() else {
+                    try credentialStore.delete()
                     return
                 }
-                normalizedToken = oauthPayload.accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
-                sessionStore.oauthGrantedScopes = oauthPayload.grantedScopes
-            } else {
-                normalizedToken = credentials.token.trimmingCharacters(in: .whitespacesAndNewlines)
+                try await startSession(
+                    credentials,
+                    token: tokens.accessToken,
+                    grantedScopes: tokens.grantedScopes,
+                    preferredZoneID: preferredZoneID
+                )
             }
-            let normalizedAccountID = credentials.normalizedAccountID
-            guard normalizedToken.isEmpty == false else {
-                try credentialPersistence.deleteAllCredentials()
-                return
-            }
-
-            if lookup.didLoadLegacyCredentials {
-                try credentialPersistence.migrateLegacyCredentials(credentials, to: selectedStorageMode)
-            }
-
-            sessionStore.authenticationMethod = credentials.authenticationMethod
-            sessionStore.oauthAccountName = credentials.oauthAccountName ?? ""
-            sessionStore.oauthGrantedScopes = credentials.oauthGrantedScopes ?? []
-
-            try await establishAuthenticatedSession(
-                token: normalizedToken,
-                tokenMode: credentials.tokenMode,
-                accountID: normalizedAccountID,
-                preferredZoneID: preferredZoneID,
-                mirrorTokenInput: false,
-                authenticationMethod: credentials.authenticationMethod
-            )
         } catch {
-            shellActions.logError("Failed to bootstrap session: \(error.localizedDescription)")
-            advanceSessionRevision(reason: "clearing failed bootstrap runtime session")
-            clearSessionState(clearConnectionSettings: false)
-            let apiSessionVersion = sessionStore.takeAPISessionVersion()
-            Task {
-                await api.clearToken(ifVersion: apiSessionVersion)
-            }
-            shellActions.presentError(error)
+            // The saved credentials stay, so the next launch can try again after an outage.
+            shell.presentError(error)
         }
     }
 
-    func signIn(
-        preferredZoneID: String,
-        tokenMode: AuthTokenMode,
-        accountID: String
-    ) async {
-        let token = sessionStore.tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    // MARK: - Sign in
+
+    func signInWithToken(preferredZoneID: String) async {
+        let token = tokenInput.trimmed
+        let accountID = accountIDInput.trimmed
+
         guard token.isEmpty == false else {
-            shellActions.presentErrorMessage("Paste a Cloudflare API token to continue.")
+            shell.presentError(CloudflareAPIError.api("Paste a Cloudflare API token to continue."))
+            return
+        }
+        guard CloudflareAccount.isValidID(accountID) else {
+            shell.presentError(CloudflareAPIError.api(
+                "The configured account ID is missing or invalid. Enter the 32-character Cloudflare account ID that owns this account token, then reconnect or refresh."
+            ))
             return
         }
 
-        let normalizedAccountID = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
-        if tokenMode == .account, normalizedAccountID.isEmpty {
-            shellActions.presentErrorMessage(TokenPermissionGuidance.accountContextMessage(tokenMode: .account))
-            return
-        }
-
-        shellActions.logNotice("Starting Cloudflare sign-in.")
-        sessionStore.isAuthenticating = true
-        defer { sessionStore.isAuthenticating = false }
+        isAuthenticating = true
+        defer { isAuthenticating = false }
 
         do {
-            try await establishAuthenticatedSession(
-                token: token,
-                tokenMode: tokenMode,
-                accountID: normalizedAccountID,
-                preferredZoneID: preferredZoneID,
-                mirrorTokenInput: true,
-                authenticationMethod: .accountToken
-            )
+            let credentials = StoredCredentials(token: token, accountID: accountID)
+            try await startSession(credentials, token: token, isNew: true, preferredZoneID: preferredZoneID)
+            tokenInput = ""
         } catch {
-            shellActions.presentError(error)
+            shell.presentError(error)
         }
     }
 
-    func startOAuthAuthorization() {
-        OAuthDiagnostics.notice(
-            """
-            User initiated Cloudflare OAuth login. configured=\(OAuthConfig.isConfigured) \
-            clientID=\(OAuthDiagnostics.redactSecret(OAuthConfig.clientID)) \
-            selectedScopes=\(oauthSessionStore.selectedScopes.joined(separator: ", "))
-            """
-        )
+    func signInWithOAuth(preferredZoneID: String) async {
+        guard isAuthorizingWithOAuth == false else { return }
+        isAuthorizingWithOAuth = true
+        defer { isAuthorizingWithOAuth = false }
+
         do {
-            try oauthCoordinator.startAuthorization(
-                scopes: oauthSessionStore.scopeString,
-                sessionStore: oauthSessionStore
-            )
+            let request = try OAuthAuthorizationRequest(scopes: Array(oauthPermissions.scopes))
+            let code = try request.authorizationCode(from: await authorizer.authorize(request))
+            let tokens = try await oauthClient.exchange(code: code, codeVerifier: request.codeVerifier)
+            try await tokenManager.save(tokens)
+            try await signIn(with: tokens, preferredZoneID: preferredZoneID)
         } catch {
-            OAuthDiagnostics.error("Failed to start Cloudflare OAuth login: \(error.localizedDescription)")
-            oauthSessionStore.resetPendingAuthorization()
-            shellActions.presentError(error)
+            shell.presentError(error)
         }
     }
 
-    func toggleOAuthPermission(_ permissionID: String) {
-        oauthSessionStore.togglePermission(permissionID)
-    }
+    private func signIn(with tokens: OAuthTokenPayload, preferredZoneID: String) async throws {
+        async let displayName = oauthClient.fetchDisplayName(accessToken: tokens.accessToken)
 
-    func toggleOAuthEditPermission(_ permissionID: String) {
-        oauthSessionStore.toggleEditPermission(permissionID)
-    }
-
-    func applyOAuthPreset(_ preset: OAuthPermissionPreset) {
-        oauthSessionStore.applyPreset(preset)
-    }
-
-    func signOut() {
-        shellActions.logNotice("Signing out of Cloudflare session.")
-        Task {
-            await OAuthTokenManager.shared.clear()
-            if sessionStore.authenticationMethod == .oauth,
-               let payload = try? OAuthTokenStore.load()
-            {
-                await oauthCoordinator.revokeCurrentToken(payload)
-                try? OAuthTokenStore.delete()
-            }
-
-            let credentialDeletionError = clearPersistedSession(clearConnectionSettings: true)
-            if let credentialDeletionError {
-                shellActions.presentErrorMessage(
-                    """
-                    Signed out locally, but failed to remove saved credentials.
-
-                    \(credentialDeletionError.localizedDescription)
-                    """
-                )
-            }
-        }
-    }
-
-    func updateCredentialStorageMode(_ mode: CredentialStorageMode) async {
-        let previousMode = sessionStore.credentialStorageMode
-        guard previousMode != mode else { return }
-
+        let sessionID = await workspace.api.startSession(token: tokens.accessToken, isRefreshable: true)
+        let account: CloudflareAccount
         do {
-            try await credentialPersistence.persistCurrentCredentials(to: mode, previousMode: previousMode)
-            sessionStore.credentialStorageMode = mode
-            shellActions.presentNotice("Token storage updated.")
-        } catch {
-            shellActions.presentError(error)
-        }
-    }
-
-    @discardableResult
-    func invalidateSessionForUnauthorized() -> String? {
-        shellActions.logNotice("Invalidating session after unauthorized response.")
-        advanceSessionRevision(reason: "invalidating unauthorized runtime session")
-        clearSessionState(clearConnectionSettings: false)
-        let apiSessionVersion = sessionStore.takeAPISessionVersion()
-
-        Task {
-            await api.clearToken(ifVersion: apiSessionVersion)
-        }
-
-        return nil
-    }
-
-    private func establishAuthenticatedSession(
-        token: String,
-        tokenMode: AuthTokenMode,
-        accountID: String,
-        preferredZoneID: String,
-        mirrorTokenInput: Bool,
-        authenticationMethod: AuthenticationMethod
-    ) async throws {
-        shellActions.logDebug("Establishing authenticated Cloudflare session.")
-        try await verifySession(
-            token: token,
-            tokenMode: tokenMode,
-            accountID: accountID,
-            mirrorTokenInput: mirrorTokenInput,
-            authenticationMethod: authenticationMethod
-        )
-        credentialPersistence.persistAuthenticatedSession(
-            token: token,
-            tokenMode: tokenMode,
-            accountID: accountID,
-            authenticationMethod: authenticationMethod,
-            oauthAccountName: sessionStore.oauthAccountName.isEmpty ? nil : sessionStore.oauthAccountName,
-            oauthGrantedScopes: sessionStore.oauthGrantedScopes
-        )
-        sessionStore.clearSensitiveTokenState()
-        await workspaceLoader.refreshAuthenticatedWorkspace(preferredZoneID: preferredZoneID)
-    }
-
-    private func verifySession(
-        token: String,
-        tokenMode: AuthTokenMode,
-        accountID: String,
-        mirrorTokenInput: Bool,
-        authenticationMethod: AuthenticationMethod
-    ) async throws {
-        advanceSessionRevision(reason: "verifying Cloudflare credentials")
-        sessionStore.authenticationMethod = authenticationMethod
-        sessionStore.tokenMode = tokenMode
-        sessionStore.accountIDInput = accountID
-        sessionStore.tokenVerification = nil
-        sessionStore.isSignedIn = false
-
-        if mirrorTokenInput {
-            sessionStore.tokenInput = token
-        } else {
-            sessionStore.clearSensitiveTokenState()
-        }
-
-        do {
-            let version = await api.configure(token: token)
-            sessionStore.storeAPISessionVersion(version)
-            if authenticationMethod == .oauth {
-                sessionStore.tokenVerification = TokenVerification(
-                    id: "oauth",
-                    status: .active,
-                    expiresOn: nil,
-                    notBefore: nil
-                )
-            } else {
-                sessionStore.tokenVerification = try await api.verifyToken(
-                    mode: tokenMode,
-                    accountID: accountID
-                )
-            }
-            sessionStore.isSignedIn = true
-            shellActions.logNotice("Cloudflare token verified successfully.")
-        } catch {
-            let version = sessionStore.takeAPISessionVersion()
-            await api.clearToken(ifVersion: version)
-            sessionStore.tokenVerification = nil
-            sessionStore.isSignedIn = false
-            shellActions.logError("Cloudflare token verification failed: \(error.localizedDescription)")
-            throw error
-        }
-    }
-
-    private func handleOAuthCallback(_ url: URL) async {
-        OAuthDiagnostics.notice("Beginning OAuth callback handling in AuthenticationViewModel.")
-        do {
-            let callback = try oauthCoordinator.handleCallbackURL(url, sessionStore: oauthSessionStore)
-            oauthSessionStore.statusMessage = "Exchanging Cloudflare authorization..."
-            OAuthDiagnostics.notice(
-                "OAuth callback parsed successfully. code=\(OAuthDiagnostics.redactSecret(callback.code)) state=\(OAuthDiagnostics.redactSecret(callback.state))."
-            )
-            let payload = try await oauthCoordinator.exchangeCodeForToken(
-                callback: callback,
-                sessionStore: oauthSessionStore
-            )
-            OAuthDiagnostics.notice(
-                """
-                Received OAuth token payload. refreshTokenPresent=\(payload.refreshToken?.isEmpty == false) \
-                expiresAt=\(OAuthDiagnostics.describeDate(payload.expiresAt)) \
-                grantedScopes=\(payload.grantedScopes.joined(separator: ", "))
-                """
-            )
-            let refreshedPayload = try await oauthCoordinator.refreshTokenIfNeeded(payload)
-            try OAuthTokenStore.save(refreshedPayload)
-            OAuthDiagnostics.notice(
-                """
-                Persisted OAuth token payload. expiresAt=\(OAuthDiagnostics.describeDate(refreshedPayload.expiresAt)) \
-                grantedScopes=\(refreshedPayload.grantedScopes.joined(separator: ", "))
-                """
-            )
-
-            let userInfo = await oauthCoordinator.fetchUserInfo(accessToken: refreshedPayload.accessToken)
-            let accounts = try await oauthCoordinator.fetchAccounts(accessToken: refreshedPayload.accessToken)
-            let resolvedAccountID = accounts.first?.id ?? ""
-            let resolvedAccountName = userInfo?.email ?? userInfo?.name ?? accounts.first?.name ?? ""
-
-            OAuthDiagnostics.notice(
-                """
-                OAuth identity resolved. accountCount=\(accounts.count) \
-                selectedAccountID=\(OAuthDiagnostics.redactSecret(resolvedAccountID)) \
-                selectedAccountName=\(resolvedAccountName.isEmpty ? "<empty>" : resolvedAccountName)
-                """
-            )
-
-            guard resolvedAccountID.isEmpty == false else {
-                OAuthDiagnostics.error("OAuth flow finished without any accessible Cloudflare account.")
+            guard let first = try await workspace.api.listAccounts().first else {
                 throw CloudflareAPIError.api("Cloudflare OAuth succeeded, but no accessible account was returned.")
             }
-
-            sessionStore.oauthAccountName = resolvedAccountName
-            sessionStore.oauthGrantedScopes = refreshedPayload.grantedScopes
-            OAuthDiagnostics.notice("Establishing authenticated app session from OAuth token.")
-
-            try await establishAuthenticatedSession(
-                token: refreshedPayload.accessToken,
-                tokenMode: .account,
-                accountID: resolvedAccountID,
-                preferredZoneID: zoneStore.selectedZoneID ?? "",
-                mirrorTokenInput: false,
-                authenticationMethod: .oauth
-            )
-
-            oauthSessionStore.resetPendingAuthorization()
-            OAuthDiagnostics.notice("OAuth login flow completed successfully.")
+            account = first
         } catch {
-            OAuthDiagnostics.error("OAuth callback handling failed: \(error.localizedDescription)")
-            oauthSessionStore.resetPendingAuthorization()
-            shellActions.presentError(error)
+            await workspace.api.endSession(sessionID)
+            _ = try? await tokenManager.removeTokens()
+            throw error
+        }
+
+        let credentials = StoredCredentials(
+            token: "",
+            accountID: account.id,
+            method: .oauth,
+            oauthAccountName: await displayName ?? account.name
+        )
+        try await startSession(
+            credentials,
+            token: tokens.accessToken,
+            grantedScopes: tokens.grantedScopes,
+            isNew: true,
+            preferredZoneID: preferredZoneID
+        )
+    }
+
+    /// Verifies `token` with Cloudflare, then opens the workspace.
+    private func startSession(
+        _ credentials: StoredCredentials,
+        token: String,
+        grantedScopes: [String] = [],
+        isNew: Bool = false,
+        preferredZoneID: String
+    ) async throws {
+        let isOAuth = credentials.method == .oauth
+        let sessionID = await workspace.api.startSession(token: token, isRefreshable: isOAuth)
+
+        let verification: TokenVerification
+        do {
+            verification = isOAuth ? .oauth : try await workspace.api.verifyToken(accountID: credentials.accountID)
+        } catch {
+            await workspace.api.endSession(sessionID)
+            throw error
+        }
+
+        workspace.begin(AccountSession(
+            id: sessionID,
+            accountID: credentials.accountID,
+            method: credentials.method,
+            oauthAccountName: credentials.oauthAccountName,
+            oauthGrantedScopes: grantedScopes,
+            tokenVerification: verification
+        ))
+        // Save before anything else suspends, so signing out right away also removes what is saved here.
+        if isNew {
+            save(credentials)
+        }
+        await workspace.perform {
+            try await workspace.loadZones(preferredZoneID: preferredZoneID)
         }
     }
 
-    private func clearPersistedSession(clearConnectionSettings: Bool) -> Error? {
-        advanceSessionRevision(
-            reason: clearConnectionSettings
-                ? "clearing persisted session"
-                : "clearing unauthorized session"
-        )
-        let credentialDeletionError = credentialPersistence.deletePersistedCredentials(
-            storageMode: sessionStore.credentialStorageMode
-        )
-        clearSessionState(clearConnectionSettings: clearConnectionSettings)
-        let apiSessionVersion = sessionStore.takeAPISessionVersion()
-
-        Task {
-            await api.clearToken(ifVersion: apiSessionVersion)
+    /// The session works even when saving fails. The user only has to sign in again next time.
+    private func save(_ credentials: StoredCredentials) {
+        do {
+            try credentialStore.save(credentials)
+        } catch {
+            shell.presentError(error)
         }
-
-        return credentialDeletionError
     }
 
-    private func clearSessionState(clearConnectionSettings: Bool) {
-        sessionStore.resetAuthenticationState(clearConnectionSettings: clearConnectionSettings)
-        zoneStore.clearWorkspace()
-        resetZoneScopedState()
+    // MARK: - Sign out
+
+    /// Signs out on this device at once, even when offline, and then revokes OAuth tokens.
+    func signOut() async {
+        guard let session else { return }
+        workspace.end()
+        accountIDInput = ""
+        tokenInput = ""
+
+        do {
+            try credentialStore.delete()
+            let tokens = try await tokenManager.removeTokens()
+            await workspace.api.endSession(session.id)
+            if let tokens, session.method == .oauth {
+                await oauthClient.revoke(tokens)
+            }
+        } catch {
+            await workspace.api.endSession(session.id)
+            shell.presentError(CloudflareAPIError.api("""
+            Signed out locally, but failed to remove saved credentials.
+
+            \(error.localizedDescription)
+            """))
+        }
     }
 
-    private func resetZoneScopedState() {
-        WorkspaceStateResetter.resetZoneScopedState(
-            zoneStore: zoneStore,
-            dnsStore: dnsStore,
-            emailRoutingStore: emailRoutingStore,
-            emailSendingStore: emailSendingStore,
-            rulesStore: rulesStore,
-            accountStore: accountStore,
-            loadStateStore: loadStateStore
-        )
+    /// Some Cloudflare products answer 401 when the token is valid but not allowed to use them. The session
+    /// only ends when Cloudflare rejects the token itself. Returns whether it ended.
+    private func endSessionIfRejected() async -> Bool {
+        if let sessionCheck {
+            return await sessionCheck.value
+        }
+        guard let session else { return true }
+
+        let check = Task {
+            guard await isTokenRejected(session) else { return false }
+            if self.session?.id == session.id {
+                endRejectedSession(session)
+            }
+            return true
+        }
+        sessionCheck = check
+        defer { sessionCheck = nil }
+        return await check.value
     }
 
-    private func advanceSessionRevision(reason: String) {
-        let revision = sessionStore.advanceSessionRevision()
-        shellActions.logDebug("Advanced session revision to \(revision) (\(reason)).")
+    /// Without a clear answer, for example while offline, the session stays.
+    private func isTokenRejected(_ session: AccountSession) async -> Bool {
+        do {
+            switch session.method {
+            case .accountToken:
+                return try await workspace.api.verifyToken(accountID: session.accountID).status != .active
+            case .oauth:
+                _ = try await workspace.api.listAccounts()
+                return false
+            }
+        } catch {
+            return error as? CloudflareAPIError == .unauthorized
+        }
+    }
+
+    /// The saved copy of the token stays until the user signs in again or out.
+    private func endRejectedSession(_ session: AccountSession) {
+        workspace.end()
+        if session.method == .accountToken {
+            accountIDInput = session.accountID
+        }
+        shell.presentError(CloudflareAPIError.api(
+            "Your Cloudflare authorization is no longer valid. Please sign in again."
+        ))
+
+        let api = workspace.api
+        Task { await api.endSession(session.id) }
     }
 }

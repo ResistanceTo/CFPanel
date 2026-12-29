@@ -1,292 +1,181 @@
 import SwiftUI
 
+enum DataProduct: CaseIterable, Identifiable {
+    case kv
+    case r2
+    case d1
+    case queues
+    case vectorize
+    case hyperdrive
+
+    var id: Self { self }
+
+    var title: LocalizedStringResource {
+        switch self {
+        case .kv: "KV"
+        case .r2: "R2"
+        case .d1: "D1"
+        case .queues: "Queues"
+        case .vectorize: "Vectorize"
+        case .hyperdrive: "Hyperdrive"
+        }
+    }
+
+    var subtitle: LocalizedStringResource {
+        switch self {
+        case .kv: "Namespaces and key previews."
+        case .r2: "Buckets and object storage regions."
+        case .d1: "Databases, regions, and storage usage."
+        case .queues: "Queue topology, producers, and consumers."
+        case .vectorize: "Vector indexes and metadata schema."
+        case .hyperdrive: "Origin acceleration configs and caching behavior."
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .kv: "shippingbox.circle"
+        case .r2: "externaldrive"
+        case .d1: "cylinder.split.1x2"
+        case .queues: "point.3.filled.connected.trianglepath.dotted"
+        case .vectorize: "sparkles.rectangle.stack"
+        case .hyperdrive: "bolt.horizontal.circle"
+        }
+    }
+}
+
 struct DataServicesView: View {
-    @Environment(DataServicesOverviewViewModel.self) private var dataServicesOverviewViewModel
+    @Environment(Workspace.self) private var workspace
+    @Environment(DataServicesViewModel.self) private var services
 
     var body: some View {
         List {
-            DataServicesAccountContextSection(accountID: dataServicesOverviewViewModel.resolvedAccountID)
-
-            Section("Storage") {
-                DataServiceProductLink(
-                    product: .kv,
-                    subtitle: "Namespaces and key previews. Open this list to load KV only."
-                )
-                DataServiceProductLink(
-                    product: .r2,
-                    subtitle: "Buckets, regions, and object lock metadata."
-                )
-                DataServiceProductLink(
-                    product: .d1,
-                    subtitle: "Databases, regions, and storage usage."
-                )
+            if let accountID = workspace.accountID {
+                Section("Account Context") {
+                    IdentifierRow("Account ID", value: accountID)
+                }
             }
 
-            Section("Pipelines & Specialized Data") {
-                DataServiceProductLink(
-                    product: .queues,
-                    subtitle: "Queue topology, producers, and consumers."
-                )
-                DataServiceProductLink(
-                    product: .vectorize,
-                    subtitle: "Vector indexes and metadata schema."
-                )
-                DataServiceProductLink(
-                    product: .hyperdrive,
-                    subtitle: "Origin acceleration configs and caching behavior."
-                )
-            }
+            productSection("Storage", products: [.kv, .r2, .d1])
+            productSection("Pipelines & Specialized Data", products: [.queues, .vectorize, .hyperdrive])
         }
         .navigationTitle("Data Services")
-        .navigationDestination(for: AccountDataProduct.self) { product in
-            switch product {
-            case .kv:
-                KVCatalogView()
-            case .r2:
-                R2CatalogView()
-            case .d1:
-                D1CatalogView()
-            case .queues:
-                QueuesCatalogView()
-            case .vectorize:
-                VectorizeCatalogView()
-            case .hyperdrive:
-                HyperdriveCatalogView()
+    }
+
+    private func productSection(_ title: LocalizedStringResource, products: [DataProduct]) -> some View {
+        Section {
+            ForEach(products) { product in
+                NavigationLink {
+                    catalog(for: product)
+                } label: {
+                    CompactNavigationRow(
+                        title: product.title,
+                        subtitle: product.subtitle,
+                        systemImage: product.systemImage
+                    )
+                }
+            }
+        } header: {
+            Text(title)
+        }
+    }
+
+    @ViewBuilder
+    private func catalog(for product: DataProduct) -> some View {
+        switch product {
+        case .kv:
+            DataCatalogView(product, title: "Namespaces", catalog: services.kvNamespaces) {
+                KVNamespaceRow(namespace: $0)
+            } detail: {
+                KVNamespaceView(namespace: $0)
+            }
+        case .r2:
+            DataCatalogView(product, title: "Buckets", catalog: services.r2Buckets) {
+                R2BucketRow(bucket: $0)
+            } detail: {
+                R2BucketView(bucket: $0)
+            }
+        case .d1:
+            DataCatalogView(product, title: "Databases", catalog: services.d1Databases) {
+                D1DatabaseRow(database: $0)
+            } detail: {
+                D1DatabaseView(database: $0)
+            }
+        case .queues:
+            DataCatalogView(product, title: "Queues", catalog: services.queues) {
+                QueueRow(queue: $0)
+            } detail: {
+                QueueView(queue: $0)
+            }
+        case .vectorize:
+            DataCatalogView(product, title: "Indexes", catalog: services.vectorizeIndexes) {
+                VectorizeIndexRow(index: $0)
+            } detail: {
+                VectorizeIndexView(index: $0)
+            }
+        case .hyperdrive:
+            DataCatalogView(product, title: "Configurations", catalog: services.hyperdriveConfigs) {
+                HyperdriveConfigRow(config: $0)
+            } detail: {
+                HyperdriveConfigView(config: $0)
             }
         }
     }
 }
 
-struct KVCatalogView: View {
-    @Environment(KVViewModel.self) private var kvViewModel
+/// The list of one product's resources.
+private struct DataCatalogView<Item: Identifiable & Sendable, Row: View, Detail: View>: View where Item.ID: Sendable {
+    let product: DataProduct
+    let title: LocalizedStringResource
+    let catalog: AccountCatalog<Item>
+    @ViewBuilder let row: (Item) -> Row
+    @ViewBuilder let detail: (Item) -> Detail
 
-    var body: some View {
-        List {
-            DataServiceIntroSection(text: "Namespaces and key previews.")
-
-            if kvViewModel.isRefreshingKV && kvViewModel.kvNamespaces.isEmpty {
-                Section {
-                    ProgressView("Loading KV")
-                }
-            } else if kvViewModel.kvNamespaces.isEmpty {
-                DataServiceStatusSection(message: kvViewModel.kvStatusMessage ?? "No KV namespaces found.")
-            } else {
-                Section("Namespaces") {
-                    ForEach(kvViewModel.kvNamespaces) { namespace in
-                        NavigationLink(value: namespace) {
-                            KVNamespaceCatalogRow(namespace: namespace)
-                        }
-                    }
-                }
-            }
-        }
-        .navigationTitle("KV")
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: KVNamespace.self) { namespace in
-            KVNamespaceDetailView(namespace: namespace)
-        }
-        .task(id: kvViewModel.resolvedAccountID) {
-            guard let accountID = kvViewModel.resolvedAccountID else { return }
-            guard kvViewModel.isLoaded(for: accountID) == false else { return }
-            await kvViewModel.refreshKVCatalog()
-        }
-        .refreshable {
-            await kvViewModel.refreshKVCatalog(force: true)
-        }
+    init(
+        _ product: DataProduct,
+        title: LocalizedStringResource,
+        catalog: AccountCatalog<Item>,
+        @ViewBuilder row: @escaping (Item) -> Row,
+        @ViewBuilder detail: @escaping (Item) -> Detail
+    ) {
+        self.product = product
+        self.title = title
+        self.catalog = catalog
+        self.row = row
+        self.detail = detail
     }
-}
-
-struct R2CatalogView: View {
-    @Environment(R2ViewModel.self) private var r2ViewModel
 
     var body: some View {
         List {
-            DataServiceIntroSection(text: "Buckets, regions, and object lock metadata.")
+            Section {
+                Text(product.subtitle)
+                    .footnoteStyle()
+            }
 
-            if r2ViewModel.isRefreshingR2 && r2ViewModel.r2Buckets.isEmpty {
+            if catalog.items.isEmpty == false {
                 Section {
-                    ProgressView("Loading R2")
-                }
-            } else if r2ViewModel.r2Buckets.isEmpty {
-                DataServiceStatusSection(message: r2ViewModel.r2StatusMessage ?? "No R2 buckets found.")
-            } else {
-                Section("Buckets") {
-                    ForEach(r2ViewModel.r2Buckets) { bucket in
-                        NavigationLink(value: bucket) {
-                            R2BucketCatalogRow(bucket: bucket)
+                    ForEach(catalog.items) { item in
+                        NavigationLink {
+                            detail(item)
+                        } label: {
+                            row(item)
                         }
                     }
+                } header: {
+                    Text(title)
                 }
-            }
-        }
-        .navigationTitle("R2")
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: R2Bucket.self) { bucket in
-            R2BucketDetailView(bucket: bucket)
-        }
-        .task(id: r2ViewModel.resolvedAccountID) {
-            guard let accountID = r2ViewModel.resolvedAccountID else { return }
-            guard r2ViewModel.isLoaded(for: accountID) == false else { return }
-            await r2ViewModel.refreshR2Catalog()
-        }
-        .refreshable {
-            await r2ViewModel.refreshR2Catalog(force: true)
-        }
-    }
-}
-
-struct D1CatalogView: View {
-    @Environment(D1ViewModel.self) private var d1ViewModel
-
-    var body: some View {
-        List {
-            DataServiceIntroSection(text: "Databases, regions, and storage usage.")
-
-            if d1ViewModel.isRefreshingD1 && d1ViewModel.d1Databases.isEmpty {
+            } else if catalog.isRefreshing {
                 Section {
-                    ProgressView("Loading D1")
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
                 }
-            } else if d1ViewModel.d1Databases.isEmpty {
-                DataServiceStatusSection(message: d1ViewModel.d1StatusMessage ?? "No D1 databases found.")
             } else {
-                Section("Databases") {
-                    ForEach(d1ViewModel.d1Databases) { database in
-                        NavigationLink(value: database) {
-                            D1DatabaseCatalogRow(database: database)
-                        }
-                    }
-                }
+                MessageSection(message: catalog.statusMessage)
             }
         }
-        .navigationTitle("D1")
+        .navigationTitle(Text(product.title))
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: D1Database.self) { database in
-            D1DatabaseDetailView(database: database)
-        }
-        .task(id: d1ViewModel.resolvedAccountID) {
-            guard let accountID = d1ViewModel.resolvedAccountID else { return }
-            guard d1ViewModel.isLoaded(for: accountID) == false else { return }
-            await d1ViewModel.refreshD1Catalog()
-        }
-        .refreshable {
-            await d1ViewModel.refreshD1Catalog(force: true)
-        }
-    }
-}
-
-struct QueuesCatalogView: View {
-    @Environment(QueuesViewModel.self) private var queuesViewModel
-
-    var body: some View {
-        List {
-            DataServiceIntroSection(text: "Queue topology, producers, and consumers.")
-
-            if queuesViewModel.isRefreshingQueues && queuesViewModel.queues.isEmpty {
-                Section {
-                    ProgressView("Loading Queues")
-                }
-            } else if queuesViewModel.queues.isEmpty {
-                DataServiceStatusSection(message: queuesViewModel.queuesStatusMessage ?? "No Queues found.")
-            } else {
-                Section("Queues") {
-                    ForEach(queuesViewModel.queues) { queue in
-                        NavigationLink(value: queue) {
-                            QueueCatalogRow(queue: queue)
-                        }
-                    }
-                }
-            }
-        }
-        .navigationTitle("Queues")
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: QueueSummary.self) { queue in
-            QueueDetailView(queue: queue)
-        }
-        .task(id: queuesViewModel.resolvedAccountID) {
-            guard let accountID = queuesViewModel.resolvedAccountID else { return }
-            guard queuesViewModel.isLoaded(for: accountID) == false else { return }
-            await queuesViewModel.refreshQueuesCatalog()
-        }
-        .refreshable {
-            await queuesViewModel.refreshQueuesCatalog(force: true)
-        }
-    }
-}
-
-struct VectorizeCatalogView: View {
-    @Environment(VectorizeViewModel.self) private var vectorizeViewModel
-
-    var body: some View {
-        List {
-            DataServiceIntroSection(text: "Vector indexes and metadata schema.")
-
-            if vectorizeViewModel.isRefreshingVectorize && vectorizeViewModel.vectorizeIndexes.isEmpty {
-                Section {
-                    ProgressView("Loading Vectorize")
-                }
-            } else if vectorizeViewModel.vectorizeIndexes.isEmpty {
-                DataServiceStatusSection(message: vectorizeViewModel.vectorizeStatusMessage ?? "No Vectorize indexes found.")
-            } else {
-                Section("Indexes") {
-                    ForEach(vectorizeViewModel.vectorizeIndexes) { index in
-                        NavigationLink(value: index) {
-                            VectorizeIndexCatalogRow(index: index)
-                        }
-                    }
-                }
-            }
-        }
-        .navigationTitle("Vectorize")
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: VectorizeIndex.self) { index in
-            VectorizeIndexDetailView(index: index)
-        }
-        .task(id: vectorizeViewModel.resolvedAccountID) {
-            guard let accountID = vectorizeViewModel.resolvedAccountID else { return }
-            guard vectorizeViewModel.isLoaded(for: accountID) == false else { return }
-            await vectorizeViewModel.refreshVectorizeCatalog()
-        }
-        .refreshable {
-            await vectorizeViewModel.refreshVectorizeCatalog(force: true)
-        }
-    }
-}
-
-struct HyperdriveCatalogView: View {
-    @Environment(HyperdriveViewModel.self) private var hyperdriveViewModel
-
-    var body: some View {
-        List {
-            DataServiceIntroSection(text: "Origin acceleration configs and caching behavior.")
-
-            if hyperdriveViewModel.isRefreshingHyperdrive && hyperdriveViewModel.hyperdriveConfigs.isEmpty {
-                Section {
-                    ProgressView("Loading Hyperdrive")
-                }
-            } else if hyperdriveViewModel.hyperdriveConfigs.isEmpty {
-                DataServiceStatusSection(message: hyperdriveViewModel.hyperdriveStatusMessage ?? "No Hyperdrive configs found.")
-            } else {
-                Section("Configurations") {
-                    ForEach(hyperdriveViewModel.hyperdriveConfigs) { config in
-                        NavigationLink(value: config) {
-                            HyperdriveConfigCatalogRow(config: config)
-                        }
-                    }
-                }
-            }
-        }
-        .navigationTitle("Hyperdrive")
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: HyperdriveConfig.self) { config in
-            HyperdriveConfigDetailView(config: config)
-        }
-        .task(id: hyperdriveViewModel.resolvedAccountID) {
-            guard let accountID = hyperdriveViewModel.resolvedAccountID else { return }
-            guard hyperdriveViewModel.isLoaded(for: accountID) == false else { return }
-            await hyperdriveViewModel.refreshHyperdriveCatalog()
-        }
-        .refreshable {
-            await hyperdriveViewModel.refreshHyperdriveCatalog(force: true)
-        }
+        .task { await catalog.refresh() }
+        .refreshable { await catalog.refresh(force: true) }
     }
 }

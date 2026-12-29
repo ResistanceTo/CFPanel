@@ -1,19 +1,17 @@
 import SwiftUI
 
 struct SitesView: View {
-    @Environment(SitesViewModel.self) private var sitesViewModel
+    @Environment(Workspace.self) private var workspace
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @AppStorage("pinned_zone_id") private var pinnedZoneID: String = ""
+    @AppStorage("pinned_zone_id") private var pinnedZoneID = ""
     @State private var path: [SitesRoute] = []
     @State private var selectedRoute: SitesRoute? = .overview
 
     var body: some View {
-        Group {
-            if horizontalSizeClass == .regular {
-                regularLayout
-            } else {
-                compactLayout
-            }
+        if horizontalSizeClass == .regular {
+            regularLayout
+        } else {
+            compactLayout
         }
     }
 
@@ -21,19 +19,15 @@ struct SitesView: View {
         NavigationStack(path: $path) {
             List {
                 currentZoneSection
-                statusAndInventorySection
-                routingAndDeliverySection
-                mailFlowsSection
-                siteControlsSection
+                routeSection("Status & Inventory", routes: [.overview, .dnsRecords])
+                routeSection("Routing & Delivery", routes: [.dnsSettings, .sslTLS, .caching])
+                routeSection("Mail Flows", routes: [.emailRouting, .emailSending])
+                routeSection("Site Controls", routes: [.advancedSettings])
                 zonesSection
             }
             .navigationTitle("Sites")
-            .refreshable {
-                await refreshWorkspace()
-            }
-            .navigationDestination(for: SitesRoute.self) { route in
-                destinationView(for: route)
-            }
+            .refreshable { await workspace.refresh(preferredZoneID: pinnedZoneID) }
+            .navigationDestination(for: SitesRoute.self, destination: destination)
         }
     }
 
@@ -41,18 +35,16 @@ struct SitesView: View {
         NavigationSplitView {
             List(selection: $selectedRoute) {
                 currentZoneSection
-                workspaceSection
+                routeSection("Workspace", routes: SitesRoute.allCases)
                 zonesSection
             }
             .navigationTitle("Sites")
             .navigationSplitViewColumnWidth(min: 320, ideal: 360)
-            .refreshable {
-                await refreshWorkspace()
-            }
+            .refreshable { await workspace.refresh(preferredZoneID: pinnedZoneID) }
         } detail: {
             NavigationStack {
                 if let selectedRoute {
-                    destinationView(for: selectedRoute)
+                    destination(for: selectedRoute)
                 } else {
                     ContentUnavailableView(
                         "Select a Site Tool",
@@ -64,9 +56,9 @@ struct SitesView: View {
         }
     }
 
-    private var workspaceSection: some View {
-        Section("Workspace") {
-            ForEach(SitesRoute.allCases) { route in
+    private func routeSection(_ title: LocalizedStringResource, routes: [SitesRoute]) -> some View {
+        Section {
+            ForEach(routes) { route in
                 NavigationLink(value: route) {
                     CompactNavigationRow(
                         title: route.title,
@@ -75,54 +67,43 @@ struct SitesView: View {
                     )
                 }
             }
+        } header: {
+            Text(title)
         }
     }
 
     @ViewBuilder
-    private func destinationView(for route: SitesRoute) -> some View {
+    private func destination(for route: SitesRoute) -> some View {
         switch route {
-        case .overview:
-            SiteOverviewView()
-        case .dnsRecords:
-            DNSRecordsView()
-        case .dnsSettings:
-            SiteDNSSettingsView()
-        case .sslTLS:
-            SiteSSLTLSView()
-        case .caching:
-            SiteCachingView()
-        case .emailRouting:
-            EmailRoutingWorkspaceView()
-        case .emailSending:
-            EmailSendingWorkspaceView()
-        case .advancedSettings:
-            ZoneSettingsView()
+        case .overview: SiteOverviewView()
+        case .dnsRecords: DNSRecordsView()
+        case .dnsSettings: SiteDNSSettingsView()
+        case .sslTLS: SiteSSLTLSView()
+        case .caching: SiteCachingView()
+        case .emailRouting: EmailRoutingView()
+        case .emailSending: EmailSendingView()
+        case .advancedSettings: ZoneSettingsDirectoryView()
         }
-    }
-
-    private func refreshWorkspace() async {
-        await sitesViewModel.refreshWorkspace(preferredZoneID: sitesViewModel.selectedZoneID ?? pinnedZoneID)
     }
 
     private var currentZoneSection: some View {
         Section {
-            Picker("Switch Site", selection: activeZoneSelection) {
-                ForEach(sitesViewModel.zones) { zone in
-                    Text(zone.name).tag(zone.id)
+            Picker("Switch Site", selection: selectedZoneID) {
+                ForEach(workspace.zones) { zone in
+                    Text(zone.name).tag(zone.id as String?)
                 }
             }
-            .disabled(sitesViewModel.zones.isEmpty)
-            
-            if let zone = sitesViewModel.selectedZone {
-//                LabeledContent("Active Site", value: zone.name)
+            .disabled(workspace.zones.isEmpty)
+
+            if let zone = workspace.selectedZone {
                 LabeledContent("Site Status", value: String(localized: zone.statusTitle))
             } else {
                 Text("Select a site below before opening zone-scoped tools.")
                     .foregroundStyle(.secondary)
             }
 
-            if let lastRefreshAt = sitesViewModel.lastRefreshAt {
-                LabeledContent("Sites Refreshed", value: lastRefreshAt.formatted(date: .abbreviated, time: .shortened))
+            if let lastRefreshAt = workspace.lastRefreshAt {
+                LabeledContent("Sites Refreshed", value: lastRefreshAt.shortDateTime)
             }
         } header: {
             Text("Current Site")
@@ -131,158 +112,80 @@ struct SitesView: View {
         }
     }
 
-    private var statusAndInventorySection: some View {
-        Section("Status & Inventory") {
-            NavigationLink(value: SitesRoute.overview) {
-                CompactNavigationRow(
-                    title: SitesRoute.overview.title,
-                    subtitle: SitesRoute.overview.subtitle,
-                    systemImage: SitesRoute.overview.systemImage
-                )
-            }
-
-            NavigationLink(value: SitesRoute.dnsRecords) {
-                CompactNavigationRow(
-                    title: SitesRoute.dnsRecords.title,
-                    subtitle: SitesRoute.dnsRecords.subtitle,
-                    systemImage: SitesRoute.dnsRecords.systemImage
-                )
-            }
-        }
-    }
-
-    private var routingAndDeliverySection: some View {
-        Section("Routing & Delivery") {
-            NavigationLink(value: SitesRoute.dnsSettings) {
-                CompactNavigationRow(
-                    title: SitesRoute.dnsSettings.title,
-                    subtitle: SitesRoute.dnsSettings.subtitle,
-                    systemImage: SitesRoute.dnsSettings.systemImage
-                )
-            }
-
-            NavigationLink(value: SitesRoute.sslTLS) {
-                CompactNavigationRow(
-                    title: SitesRoute.sslTLS.title,
-                    subtitle: SitesRoute.sslTLS.subtitle,
-                    systemImage: SitesRoute.sslTLS.systemImage
-                )
-            }
-
-            NavigationLink(value: SitesRoute.caching) {
-                CompactNavigationRow(
-                    title: SitesRoute.caching.title,
-                    subtitle: SitesRoute.caching.subtitle,
-                    systemImage: SitesRoute.caching.systemImage
-                )
-            }
-        }
-    }
-
-    private var siteControlsSection: some View {
-        Section("Site Controls") {
-            NavigationLink(value: SitesRoute.advancedSettings) {
-                CompactNavigationRow(
-                    title: SitesRoute.advancedSettings.title,
-                    subtitle: SitesRoute.advancedSettings.subtitle,
-                    systemImage: SitesRoute.advancedSettings.systemImage
-                )
-            }
-        }
-    }
-
-    private var mailFlowsSection: some View {
-        Section("Mail Flows") {
-            NavigationLink(value: SitesRoute.emailRouting) {
-                CompactNavigationRow(
-                    title: SitesRoute.emailRouting.title,
-                    subtitle: SitesRoute.emailRouting.subtitle,
-                    systemImage: SitesRoute.emailRouting.systemImage
-                )
-            }
-
-            NavigationLink(value: SitesRoute.emailSending) {
-                CompactNavigationRow(
-                    title: SitesRoute.emailSending.title,
-                    subtitle: SitesRoute.emailSending.subtitle,
-                    systemImage: SitesRoute.emailSending.systemImage
-                )
-            }
-        }
-    }
-
     private var zonesSection: some View {
-        Section {
+        Section("All Sites") {
             Text("Tap to switch the active site. Default site is managed in Settings.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+                .footnoteStyle()
 
-            if sitesViewModel.zones.isEmpty {
+            if workspace.zones.isEmpty {
                 ContentUnavailableView("No Zone Found", systemImage: "globe")
                     .frame(maxWidth: .infinity)
             } else {
-                ForEach(sitesViewModel.zones) { zone in
+                ForEach(workspace.zones) { zone in
                     Button {
-                        sitesViewModel.switchSelectedZone(zone.id)
+                        workspace.selectZone(zone.id)
                     } label: {
-                        HStack(alignment: .top, spacing: 12) {
-                            Image(systemName: zone.id == sitesViewModel.selectedZoneID ? "checkmark.circle.fill" : "globe")
-                                .foregroundStyle(zone.id == sitesViewModel.selectedZoneID ? .blue : .secondary)
-                                .frame(width: 22)
-
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(zone.name)
-                                    .font(.subheadline.weight(.semibold))
-                                Text(String(localized: zone.statusTitle))
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                            }
-
-                            Spacer(minLength: 0)
-
-                            VStack(alignment: .trailing, spacing: 6) {
-                                if zone.id == sitesViewModel.selectedZoneID {
-                                    statusBadge(title: "Current", systemImage: "checkmark.circle.fill", tint: .blue)
-                                }
-
-                                if zone.id == pinnedZoneID, pinnedZoneID.isEmpty == false {
-                                    statusBadge(title: "Default", systemImage: "pin.fill", tint: .secondary)
-                                }
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        ZoneRow(
+                            zone: zone,
+                            isCurrent: zone.id == workspace.selectedZoneID,
+                            isDefault: zone.id == pinnedZoneID
+                        )
                     }
                     .buttonStyle(.plain)
                 }
             }
-        } header: {
-            Text("All Sites")
         }
     }
 
-    private func statusBadge(title: LocalizedStringResource, systemImage: String, tint: Color) -> some View {
-        Label {
-            Text(title)
-        } icon: {
-            Image(systemName: systemImage)
-        }
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(tint)
-        .accessibilityElement(children: .combine)
-    }
-
-    private var activeZoneSelection: Binding<String> {
+    private var selectedZoneID: Binding<String?> {
         Binding(
-            get: { sitesViewModel.selectedZoneID ?? "" },
-            set: { zoneID in
-                guard zoneID.isEmpty == false else { return }
-                sitesViewModel.switchSelectedZone(zoneID)
-            }
+            get: { workspace.selectedZoneID },
+            set: { workspace.selectZone($0) }
         )
     }
 }
 
-private enum SitesRoute: Hashable {
+private struct ZoneRow: View {
+    let zone: CloudflareZone
+    let isCurrent: Bool
+    let isDefault: Bool
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: isCurrent ? "checkmark.circle.fill" : "globe")
+                .foregroundStyle(isCurrent ? .blue : .secondary)
+                .frame(width: 22)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(zone.name)
+                    .font(.subheadline.weight(.semibold))
+                Text(zone.statusTitle)
+                    .footnoteStyle()
+            }
+
+            Spacer(minLength: 0)
+
+            VStack(alignment: .trailing, spacing: 6) {
+                if isCurrent {
+                    badge("Current", systemImage: "checkmark.circle.fill", tint: .blue)
+                }
+                if isDefault {
+                    badge("Default", systemImage: "pin.fill", tint: .secondary)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(.rect)
+    }
+
+    private func badge(_ title: LocalizedStringResource, systemImage: String, tint: Color) -> some View {
+        Label(title, systemImage: systemImage)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(tint)
+    }
+}
+
+private enum SitesRoute: Hashable, CaseIterable, Identifiable {
     case overview
     case dnsRecords
     case dnsSettings
@@ -291,9 +194,7 @@ private enum SitesRoute: Hashable {
     case emailRouting
     case emailSending
     case advancedSettings
-}
 
-extension SitesRoute: CaseIterable, Identifiable {
     var id: Self { self }
 
     var title: LocalizedStringResource {

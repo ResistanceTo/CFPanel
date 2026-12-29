@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct SecurityView: View {
-    @Environment(SecurityLevelViewModel.self) private var securityLevelViewModel
+    @Environment(Workspace.self) private var workspace
     @State private var path: [SecurityRoute] = []
 
     var body: some View {
@@ -18,7 +18,7 @@ struct SecurityView: View {
                 case .rules:
                     RulesCenterView()
                 case .incidentResponse:
-                    PanicCenterView()
+                    IncidentResponseView()
                 }
             }
         }
@@ -26,13 +26,12 @@ struct SecurityView: View {
 
     private var postureSection: some View {
         Section {
-            if let zoneName = securityLevelViewModel.selectedZone?.name {
-                LabeledContent("Protected Site", value: zoneName)
+            if let zone = workspace.selectedZone {
+                LabeledContent("Protected Site", value: zone.name)
             }
 
             Text("Use this section to review security posture and manage the standing policies that shape traffic handling.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+                .footnoteStyle()
 
             NavigationLink(value: SecurityRoute.overview) {
                 CompactNavigationRow(
@@ -59,8 +58,7 @@ struct SecurityView: View {
     private var incidentSection: some View {
         Section {
             Text("Use this section during active incidents when you need immediate mitigation or cache purge tools.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+                .footnoteStyle()
 
             NavigationLink(value: SecurityRoute.incidentResponse) {
                 CompactNavigationRow(
@@ -81,129 +79,38 @@ private enum SecurityRoute: Hashable {
     case incidentResponse
 }
 
-struct SecurityOverviewView: View {
-    @Environment(SecurityLevelViewModel.self) private var securityLevelViewModel
-    @State private var pendingUnderAttackMode: Bool?
-    @State private var securityErrorMessage: String?
+private struct SecurityOverviewView: View {
+    @Environment(Workspace.self) private var workspace
+    @Environment(SecurityViewModel.self) private var security
 
     var body: some View {
         Form {
-            if let securityErrorMessage {
-                Section("Status") {
-                    Text(securityErrorMessage)
-                        .foregroundStyle(.secondary)
-                }
-            }
+            MessageSection(message: security.loadFailure)
 
-            securityStatusSection
+            Section("Overview") {
+                switch security.isUnderAttackModeEnabled {
+                case true?:
+                    Text("Under Attack Mode is active for the current site. Cloudflare will apply a more aggressive protection posture until you turn it off.")
+                        .foregroundStyle(.secondary)
+                case false?:
+                    Text("The current site is running at its normal protection level.")
+                        .foregroundStyle(.secondary)
+                case nil:
+                    EmptyView()
+                }
+
+                if let zone = workspace.selectedZone {
+                    LabeledContent("Applies To", value: zone.name)
+                }
+
+                UnderAttackModeControl()
+
+                Text("Use this for active incidents or obvious malicious traffic. This is reversible, but it affects live visitor experience immediately.")
+                    .footnoteStyle()
+            }
         }
         .navigationTitle("Security Overview")
-        .task(id: securityLevelViewModel.selectedZoneID) {
-            guard let zoneID = securityLevelViewModel.selectedZoneID else { return }
-            guard securityLevelViewModel.isSecurityLoaded(for: zoneID) == false else { return }
-            do {
-                try await securityLevelViewModel.refreshSecurityState()
-                securityErrorMessage = nil
-            } catch {
-                securityErrorMessage = error.localizedDescription
-            }
-        }
-        .refreshable {
-            do {
-                try await securityLevelViewModel.refreshSecurityState()
-                securityErrorMessage = nil
-            } catch {
-                securityErrorMessage = error.localizedDescription
-            }
-        }
-        .countdownConfirmationDialog(
-            String(localized: underAttackConfirmationTitle),
-            isPresented: isShowingUnderAttackConfirmation,
-            message: underAttackConfirmationMessage,
-            actionTitle: String(localized: underAttackConfirmationActionTitle),
-            role: pendingUnderAttackMode == true ? .destructive : nil,
-            onCancel: {
-                pendingUnderAttackMode = nil
-            }
-        ) {
-            guard let requestedUnderAttackMode = pendingUnderAttackMode else { return }
-            Task {
-                await securityLevelViewModel.setUnderAttackMode(requestedUnderAttackMode)
-                pendingUnderAttackMode = nil
-            }
-        }
-    }
-
-    private var securityStatusSection: some View {
-        Section("Overview") {
-            Text(securityLevelViewModel.isUnderAttackModeEnabled ? "Under Attack Mode is active for the current site. Cloudflare will apply a more aggressive protection posture until you turn it off." : "The current site is running at its normal protection level.")
-                .foregroundStyle(.secondary)
-
-            if let zoneName = securityLevelViewModel.selectedZone?.name {
-                LabeledContent("Applies To", value: zoneName)
-            }
-
-            Button {
-                pendingUnderAttackMode = securityLevelViewModel.isUnderAttackModeEnabled == false
-            } label: {
-                Label(
-                    securityLevelViewModel.isUnderAttackModeEnabled ? "Disable Under Attack Mode" : "Enable Under Attack Mode",
-                    systemImage: securityLevelViewModel.isUnderAttackModeEnabled ? "shield.lefthalf.filled" : "shield"
-                )
-                .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(securityLevelViewModel.isUnderAttackModeEnabled ? .orange : .red)
-            .disabled(securityLevelViewModel.isPerformingPanicAction || securityLevelViewModel.selectedZoneID == nil)
-
-            Text("Use this for active incidents or obvious malicious traffic. This is reversible, but it affects live visitor experience immediately.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var isShowingUnderAttackConfirmation: Binding<Bool> {
-        Binding(
-            get: { pendingUnderAttackMode != nil },
-            set: { isPresented in
-                if isPresented == false {
-                    pendingUnderAttackMode = nil
-                }
-            }
-        )
-    }
-
-    private var underAttackConfirmationTitle: LocalizedStringResource {
-        if pendingUnderAttackMode == true {
-            return "Enable Under Attack Mode?"
-        }
-        return "Disable Under Attack Mode?"
-    }
-
-    private var underAttackConfirmationActionTitle: LocalizedStringResource {
-        if pendingUnderAttackMode == true {
-            return "Enable Now"
-        }
-        return "Disable Now"
-    }
-
-    private var underAttackConfirmationMessage: String {
-        let zoneName = securityLevelViewModel.selectedZone?.name ?? "this zone"
-        if pendingUnderAttackMode == true {
-            return DangerousOperationMessage.liveChange(
-                resource: "Under Attack Mode",
-                name: zoneName,
-                from: String(localized: "Disabled"),
-                to: String(localized: "Enabled"),
-                impact: "Cloudflare will immediately apply a more aggressive challenge flow. Real visitors may see additional checks."
-            )
-        }
-        return DangerousOperationMessage.liveChange(
-            resource: "Under Attack Mode",
-            name: zoneName,
-            from: String(localized: "Enabled"),
-            to: String(localized: "Disabled"),
-            impact: "Cloudflare will return the site to its normal security posture immediately."
-        )
+        .task(id: workspace.selectedZoneID) { await security.loadSecurityLevel() }
+        .refreshable { await security.loadSecurityLevel(force: true) }
     }
 }
